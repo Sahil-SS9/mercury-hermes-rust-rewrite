@@ -166,6 +166,11 @@ impl Session {
         runtime: Option<&std::sync::Arc<crate::plugins::PluginRuntime>>,
         cancel: &CancellationToken, events: &Sender<Event>,
     ) {
+        // A durable delegation save that failed (a recovery rewrite on a full volume) is
+        // reported once, ahead of any continuation of this turn's children.
+        if let Some(warning) = self.delegation.take_storage_warning() {
+            let _ = events.try_send(Event::Warning(warning));
+        }
         if interactive_native && self.settings.delegation.auto_resume
             && controls.hosted_lease_expires_at_ms.is_none() && let Some(runtime) = runtime
         {

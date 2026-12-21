@@ -29,6 +29,7 @@ pub fn warlock_help(args: &Value) -> Value {
 pub use mercury_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
+pub mod storage_cause;
 mod file_lock;
 mod migration_files;
 mod mcp;
