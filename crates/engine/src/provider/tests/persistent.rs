@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicI64;
 use crate::provider::responses_reasoning::{
-    self, enable_persistent, expired, expired_message, is_timing, latest_deadline, parse_deadline,
+    self, check_input_deadline, enable_persistent, expired_message, is_timing, latest_deadline, parse_deadline,
     persistent_model, persistent_reasoning, timing_item, timing_items,
 };
 
@@ -121,14 +121,14 @@ fn deadlines_parse_absolute_utc_and_expire_at_the_cutoff() {
         {"type":"reasoning_deadline","id":"new","deadline":DEADLINE}
     ]);
     assert_eq!(latest_deadline(input.as_array().unwrap()), Some(rfc));
-    assert!(!expired(&input, rfc - 1));
-    assert!(expired(&input, rfc));
-    assert!(expired(&input, rfc + 1));
-    assert!(!expired(&json!("not an array"), rfc));
-    assert!(!expired(&json!([]), rfc));
+    assert!(check_input_deadline(&input, rfc - 1).is_ok());
+    assert!(check_input_deadline(&input, rfc).is_err());
+    assert!(check_input_deadline(&input, rfc + 1).is_err());
+    assert!(check_input_deadline(&json!("not an array"), rfc).is_ok());
+    assert!(check_input_deadline(&json!([]), rfc).is_ok());
     let unreadable = json!([{"type":"reasoning_deadline","id":"new","deadline":"later"}]);
     assert_eq!(latest_deadline(unreadable.as_array().unwrap()), None);
-    assert!(!expired(&unreadable, rfc));
+    assert!(check_input_deadline(&unreadable, rfc).is_ok());
 }
 
 #[test]
@@ -303,6 +303,81 @@ async fn an_expired_retry_neither_resends_nor_gains_time() {
 }
 
 #[tokio::test]
+async fn persistent_encrypted_item_rejection_preserves_timing_and_checks_the_retry_cutoff() {
+    for expires in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = requests.clone();
+        let cutoff = parse_deadline(DEADLINE).unwrap();
+        let clock = Arc::new(AtomicI64::new(cutoff - 1));
+        let ticking = clock.clone();
+        let router = Router::new().route("/responses", post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            let ticking = ticking.clone();
+            async move {
+                let mut log = seen.lock().unwrap();
+                log.push(body);
+                if log.len() == 1 {
+                    if expires { ticking.store(cutoff, Ordering::SeqCst); }
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Invalid encrypted_content"}}))).into_response();
+                }
+                completed(vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]})])
+            }
+        }));
+        let (base, server) = serve(router).await;
+        let provider = provider_at(&base, "persistent").with_clock(crate::provider::test_clock(clock));
+        let route = provider.continuation_route().unwrap();
+        let saved = responses_reasoning::capture(&route, timing_output(DEADLINE));
+        let messages = conversation_messages(&conversation(saved, true), std::path::Path::new("."), Some(&route)).unwrap();
+        let result = provider.stream_with_replay(messages, &tools(), Some(&route), false, |_| Ok(())).await;
+        server.abort();
+        let log = requests.lock().unwrap();
+        if expires {
+            let error = result.err().expect("expired retry");
+            assert!(error.to_string().contains(&expired_message()), "{error}");
+            assert!(!can_fallback(&error));
+            assert_eq!(log.len(), 1);
+        } else {
+            assert!(result.unwrap().rejected_reasoning);
+            assert_eq!(log.len(), 2);
+            let mut expected = log[0].clone();
+            expected["input"].as_array_mut().unwrap().retain(|item| item["type"] != "reasoning");
+            assert_eq!(log[1], expected, "only the rejected opaque item should be removed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn persistent_checkpoint_refit_preserves_the_deadline_only_on_the_same_route() {
+    use crate::provider::RefitRequired::{CredentialChanged, Rejected, Unavailable};
+    let profile = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::open(profile.path()).unwrap();
+    let (events, _rx) = async_channel::unbounded();
+    for (reason, effort, changed_route, keep) in [
+        (Rejected, "persistent", false, true),
+        (Unavailable, "persistent", false, true),
+        (CredentialChanged, "persistent", false, false),
+        (Unavailable, "persistent", true, false),
+        (Rejected, "high", false, false),
+    ] {
+        let mut provider = provider_at("http://127.0.0.1:9", effort);
+        let mut route = if changed_route { Some("previous-account".into()) } else { provider.continuation_route() };
+        let saved = responses_reasoning::capture(route.as_deref().unwrap(), timing_output(DEADLINE));
+        let mut messages = conversation_messages(&conversation(saved, true), profile.path(), route.as_deref()).unwrap();
+        session.refit_checkpoint(reason, &mut route, 0, &mut provider, &mut messages, &tools(), 96_000, &events, true).await.unwrap();
+        let body = provider.stream_body(&messages, &tools()).unwrap();
+        assert!(body["input"].as_array().unwrap().iter().all(|item| item["type"] != "reasoning"));
+        let timing = timing_types_in(&body["input"]);
+        if keep {
+            assert_eq!(route, provider.continuation_route());
+            assert_eq!(timing.len(), 4);
+            assert_eq!(timing[0]["deadline"], DEADLINE);
+        } else {
+            assert!(route.is_none() && timing.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_expired_continuation_reply_uses_the_terminal_722_path() {
     let requests = Arc::new(AtomicUsize::new(0));
     let seen = requests.clone();
@@ -404,7 +479,7 @@ fn switching_effort_model_account_or_session_drops_timing_state() {
     assert!(timing_types_in(&body["input"]).is_empty(), "a new session has no timing state");
     let mut wire = persistent.stream_body(&conversation_messages(&history, directory, Some(&route)).unwrap(), &tools()).unwrap();
     assert!(!timing_types_in(&wire["input"]).is_empty());
-    persistent.discard_wire_continuation(&mut wire);
+    persistent.discard_wire_continuation(&mut wire, false);
     assert!(timing_types_in(&wire["input"]).is_empty(), "a credential change drops wire timing state");
 }
 
@@ -452,7 +527,10 @@ fn timing_only_output_is_captured_and_cleared_with_private_replay_state() {
     assert!(replay.iter().all(|item| !is_timing(item)), "a foreign route drops timing items");
     let timing = responses_reasoning::capture("route", timing_output(DEADLINE)).unwrap();
     let mut cleaned = Some(timing.clone());
-    crate::history::ProviderContinuation::clear_reasoning(&mut cleaned);
+    crate::history::ProviderContinuation::clear_reasoning(&mut cleaned, true);
+    assert_eq!(cleaned.as_ref().unwrap().parts.len(), 4);
+    assert!(cleaned.as_ref().unwrap().parts.iter().all(|part| matches!(part, ResponsePart::Timing { .. })));
+    crate::history::ProviderContinuation::clear_reasoning(&mut cleaned, false);
     assert!(cleaned.is_none(), "clearing private replay drops timing items and the empty continuation");
     responses_reasoning::attach(&mut message, &timing.parts, true, true);
     responses_reasoning::clear_replay(std::slice::from_mut(&mut message));
@@ -471,6 +549,21 @@ fn persistent_effort_is_valid_and_falls_back_to_max_off_responses() {
     let mut responses = json!({});
     options.apply_responses(&mut responses).unwrap();
     assert_eq!(responses["reasoning"], json!({"effort":"max"}));
+}
+
+#[test]
+fn persistent_effort_on_custom_routes_uses_the_supported_fixed_effort() {
+    for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo, ProviderKind::CommandCode] {
+        let mut provider = provider_at("http://127.0.0.1:9", "persistent");
+        provider.config.kind = kind;
+        for protocol in [Protocol::Responses, Protocol::OpenAi] {
+            provider.protocol = protocol;
+            let mut body = provider.stream_body(&user_messages(), &tools()).unwrap();
+            provider.apply_generation_options(&mut body).unwrap();
+            let effort = if protocol == Protocol::Responses { &body["reasoning"]["effort"] } else { &body["reasoning_effort"] };
+            assert_eq!(effort, "max", "{kind:?} {protocol:?}");
+        }
+    }
 }
 
 #[test]

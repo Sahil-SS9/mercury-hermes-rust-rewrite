@@ -38,7 +38,7 @@ mod missing_model;
 mod inference;
 mod limits;
 mod dialing;
-pub(crate) use responses_reasoning::clear_replay;
+pub(crate) use responses_reasoning::{clear_opaque_replay, clear_replay};
 mod responses_reasoning;
 
 pub(crate) use responses_reasoning::Part as ResponsePart;
@@ -1995,7 +1995,7 @@ impl Provider {
             && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
     }
 
-    fn persistent_turn(&self, tools: &[Value]) -> bool {
+    pub(crate) fn persistent_turn(&self, tools: &[Value]) -> bool {
         self.protocol == Protocol::Responses
             && self.config.kind == ProviderKind::Auto
             && !tools.is_empty()
@@ -2237,7 +2237,7 @@ impl Provider {
             return Ok(());
         }
         let mut options = self.options.clone();
-        let selected = options.reasoning_effort.take();
+        let selected = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => options.apply_responses(body)?,
             Protocol::Anthropic | Protocol::OpenAi => options.apply(body, self.protocol == Protocol::Anthropic)?,
@@ -2275,7 +2275,7 @@ impl Provider {
 
     fn apply_opencode_go_options(&self, body: &mut Value) -> Result<()> {
         let mut options = self.options.clone();
-        let effort = options.reasoning_effort.take();
+        let effort = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => {
                 options.apply_responses(body)?;
@@ -2308,7 +2308,7 @@ impl Provider {
     /// disable thinking accept it. Per-route translation mirrors the documented controls.
     fn apply_commandcode_options(&self, body: &mut Value) -> Result<()> {
         let mut options = self.options.clone();
-        let effort = options.reasoning_effort.take();
+        let effort = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => {
                 options.apply_responses(body)?;
@@ -2656,9 +2656,7 @@ impl Provider {
             // Routine renewal can change the credential after the caller assembled its transcript.
             self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
             let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
-            if responses_reasoning::expired(&wire["input"], (self.clock)()) {
-                return Err(ProviderFailure::new(FailureKind::Permanent, responses_reasoning::expired_message()).into());
-            }
+            responses_reasoning::check_input_deadline(&wire["input"], (self.clock)())?;
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
@@ -2711,7 +2709,7 @@ impl Provider {
                     if let Some(attempt) = compact.take() {
                         attempt.discard_reasoning()?;
                     }
-                    self.discard_wire_continuation(body);
+                    self.discard_wire_continuation(body, true);
                     rejected_reasoning = true;
                     continue;
                 }
@@ -2726,14 +2724,16 @@ impl Provider {
         }
     }
 
-    fn discard_wire_continuation(&self, body: &mut Value) {
+    fn discard_wire_continuation(&self, body: &mut Value, keep_timing: bool) {
         if self.protocol == Protocol::Responses {
             if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction" && !responses_reasoning::is_timing(item));
-                for item in input {
+                input.retain_mut(|item| {
+                    // A same-route retry needs the original deadline and its required ids.
+                    if responses_reasoning::is_timing(item) { return keep_timing; }
                     if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
-                }
+                    !matches!(item["type"].as_str(), Some("reasoning" | "compaction"))
+                });
             }
         } else if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
             clear_replay(messages);

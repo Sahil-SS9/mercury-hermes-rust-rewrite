@@ -95,16 +95,24 @@ pub(super) fn latest_deadline(input: &[Value]) -> Option<i64> {
     parse_deadline(item["deadline"].as_str()?)
 }
 
-pub(super) fn expired(input: &Value, now: i64) -> bool {
-    input.as_array().and_then(|input| latest_deadline(input)).is_some_and(|deadline| now >= deadline)
+pub(super) fn check_input_deadline(input: &Value, now: i64) -> Result<(), super::ProviderFailure> {
+    if input.as_array().and_then(|input| latest_deadline(input)).is_some_and(|deadline| now >= deadline) {
+        return Err(super::ProviderFailure::new(super::FailureKind::Permanent, expired_message()));
+    }
+    Ok(())
 }
 
 pub(crate) fn clear_replay(messages: &mut [Value]) {
+    strip_timing_replay(messages);
+    clear_opaque_replay(messages);
+}
+
+pub(crate) fn clear_opaque_replay(messages: &mut [Value]) {
     for message in messages {
         if let Some(fields) = message.as_object_mut() {
             fields.remove("reasoning_content");
             if let Some(order) = fields.get_mut(REASONING_ORDER).and_then(Value::as_array_mut) {
-                order.retain(|part| !matches!(part["kind"].as_str(), Some("reasoning" | "checkpoint" | "timing")));
+                order.retain(|part| !matches!(part["kind"].as_str(), Some("reasoning" | "checkpoint")));
             }
         }
     }

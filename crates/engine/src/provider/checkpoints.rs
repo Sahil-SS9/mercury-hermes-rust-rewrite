@@ -101,7 +101,7 @@ impl Provider {
                 .is_some_and(|a| !a.matches(scope, credential))
         {
             let required = attempt.take().is_some_and(|attempt| attempt.required());
-            self.discard_wire_continuation(body);
+            self.discard_wire_continuation(body, false);
             if required {
                 return Err(RefitRequired::CredentialChanged);
             }

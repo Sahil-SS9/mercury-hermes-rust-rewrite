@@ -519,6 +519,14 @@ impl GenerationOptions {
         }
     }
 
+    /// Custom routes translate or clamp a fixed effort before sending it.
+    pub(crate) fn take_fixed_effort(&mut self) -> Option<String> {
+        match self.reasoning_effort.take() {
+            Some(value) if value == "persistent" => Some("max".into()),
+            selected => selected,
+        }
+    }
+
     pub(crate) fn apply(&self, body: &mut Value, anthropic: bool) -> Result<()> {
         self.validate()?;
         if self.fast && !anthropic{body["service_tier"]=json!("priority");}
