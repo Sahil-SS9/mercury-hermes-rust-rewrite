@@ -458,6 +458,45 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
+fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
+    use super::models::Action;
+    let p = ui::palette(app.dark);
+    let mut section = column![].spacing(10);
+    if let Some(endpoint) = super::models::selected_endpoint_profile(app) {
+        section = section.push(super::models::endpoint_row(app, endpoint));
+    } else {
+        section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
+    }
+    let mut key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let mut model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let mut name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+    if !app.running {
+        key = key.on_input(Message::ApiKey);
+        model = model.on_input(Message::Model);
+        name = name.on_input(|value| Message::Models(Action::Name(value)));
+    }
+    section = section
+        .push(name)
+        .push(key)
+        .push(model)
+        .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
+        .push(row![
+            button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7, 10]).style(button::secondary),
+            button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7, 10]).style(button::secondary),
+            Space::new().width(Fill),
+            button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false)))).padding([7, 14]),
+        ].spacing(8));
+    container(section)
+        .padding([12, 14])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(p.ink(0.02).into()),
+            border: Border { color: p.ink(0.08), width: 1.0, radius: 8.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
 fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
@@ -465,17 +504,13 @@ fn api_keys(app: &Mercury) -> Element<'_, Message> {
     for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo,Preset::CommandCode] {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
-    content=content.push(super::models::endpoint_rows(app));
-    if !app.is_portal() {
-        let mut key=text_input(tr("Paste API key"),&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-        let mut model=text_input(tr("Model ID"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-        let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-        if !app.running {key=key.on_input(Message::ApiKey);model=model.on_input(Message::Model);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-        content=content.push(Space::new().height(8)).push(text(super::models::provider_label(app)).size(14).font(semibold())).push(name).push(key).push(model)
-            .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
-            .push(row![button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-                button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-                button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false)))).padding([7,14])].spacing(8));
+    if app.is_portal() {
+        content=content.push(super::models::endpoint_rows(app));
+    } else {
+        content=content
+            .push(super::models::unselected_endpoint_rows(app))
+            .push(Space::new().height(4))
+            .push(api_key_editor(app));
     }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
     if app.models.loading {content=content.push(text(tr("Loading models…")).size(12).color(p.muted));}
@@ -905,5 +940,46 @@ mod endpoint_text_tests {
         assert_eq!(connection_result(None), None, "nothing is claimed before the address answers");
         assert!(connection_result(Some(0)).unwrap().contains("lists no models"));
         assert_eq!(connection_result(Some(12)).unwrap(), "Connected. This endpoint lists 12 models: choose one, then save.");
+    }
+
+    #[test]
+    fn api_keys_keeps_selected_endpoint_adjacent_to_its_editor_after_unselected_rows() {
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+        use mercury_engine::{ProviderKind, credentials::EndpointProfile};
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.portal_connected = false;
+            app.config.base_url = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+            app.models.endpoint_name = "Custom endpoint".into();
+            app.models.selected_endpoint = Some("custom-1".into());
+            app.models.endpoints = vec![
+                EndpointProfile {
+                    id: "custom-1".into(),
+                    name: "Custom endpoint".into(),
+                    base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                    model: "gemini-2.5-pro".into(),
+                    has_key: true,
+                    kind: ProviderKind::Auto,
+                    protocol: None,
+                    native: None,
+                },
+                EndpointProfile {
+                    id: "proxy-1".into(),
+                    name: "CLIProxyAPI local".into(),
+                    base_url: "http://127.0.0.1:8317/".into(),
+                    model: String::new(),
+                    has_key: false,
+                    kind: ProviderKind::CliProxyApi,
+                    protocol: None,
+                    native: None,
+                },
+            ];
+            let labels = element_texts(api_keys(&app));
+            let proxy = labels.iter().position(|s| s == "CLIProxyAPI local").expect("unselected row");
+            let selected = labels.iter().position(|s| s == "Custom endpoint").expect("selected row");
+            let discover = labels.iter().position(|s| s == "Discover models").expect("editor controls");
+            assert!(proxy < selected, "unselected endpoints should appear above the selected config section: {labels:?}");
+            assert!(selected < discover, "selected endpoint header should appear immediately with its editor: {labels:?}");
+        });
     }
 }
