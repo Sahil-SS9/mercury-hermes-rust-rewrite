@@ -467,7 +467,7 @@ impl GenerationOptions {
         }
         if let Some(value) = &self.reasoning_effort {
             ensure!(
-                ["none", "minimal", "low", "medium", "high", "xhigh","max","ultra"].contains(&value.as_str()),
+                ["none", "minimal", "low", "medium", "high", "xhigh","max","ultra","persistent"].contains(&value.as_str()),
                 "Unsupported reasoning effort"
             );
         }
@@ -543,7 +543,7 @@ impl GenerationOptions {
                 !anthropic,
                 "Native Anthropic reasoning configuration is not supported by this model control"
             );
-            let value=if value=="ultra"{"max"}else{value.as_str()};
+            let value=if value=="ultra"||value=="persistent"{"max"}else{value.as_str()};
             if self.reasoning_object && value=="none"{body["reasoning"]=json!({"enabled":false});}
             else if self.reasoning_object {
                 body["reasoning"] = json!({"effort":value});
@@ -560,7 +560,7 @@ impl GenerationOptions {
             body["max_output_tokens"] = json!(value);
         }
         if let Some(effort) = &self.reasoning_effort {
-            let effort = if effort == "ultra" { "max" } else { effort };
+            let effort = if effort == "ultra" || effort == "persistent" { "max" } else { effort };
             body["reasoning"] = json!({"effort": effort});
         }
         Ok(())

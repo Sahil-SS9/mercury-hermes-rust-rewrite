@@ -509,7 +509,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
         messages.push(json!({"role":"user","content":format!("[Summary of the earlier part of this conversation, written to fit the model's context. It is background, not a new request.]\n{}", summary.text)}));
         messages.push(json!({"role":"assistant","content":"Understood. I will continue from there."}));
     }
-    for turn in &history.turns[skipped..] {
+    let remaining = &history.turns[skipped.min(history.turns.len())..];
+    let latest_turn = remaining.len().saturating_sub(1);
+    for (turn_index, turn) in remaining.iter().enumerate() {
+        let current_turn = turn_index == latest_turn;
         // A running turn maps one entry to one message; callers rely on that.
         let stopped = match turn.status {
             Status::Complete | Status::Running => None,
@@ -541,7 +544,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
-                        responses_reasoning::attach(&mut value, &saved.parts, same_route);
+                        responses_reasoning::attach(&mut value, &saved.parts, same_route, current_turn);
                     }
                     if !calls.is_empty() {
                         value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
@@ -1664,6 +1667,19 @@ pub(crate) struct Provider {
     fallback_credentials: Option<Vec<String>>,
     fallback_lacks_pdf: bool,
     pub(crate) pool_member: Option<crate::fallback::Member>,
+    clock: Clock,
+}
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[cfg_attr(test, mutants::skip)]
+fn system_clock() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+pub(crate) fn test_clock(now: Arc<std::sync::atomic::AtomicI64>) -> Clock {
+    Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
@@ -1781,6 +1797,7 @@ impl Provider {
             fallback_credentials: None,
             fallback_lacks_pdf: false,
             pool_member: None,
+            clock: Arc::new(system_clock),
         })
     }
 
@@ -1978,6 +1995,20 @@ impl Provider {
             && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
     }
 
+    fn persistent_turn(&self, tools: &[Value]) -> bool {
+        self.protocol == Protocol::Responses
+            && self.config.kind == ProviderKind::Auto
+            && !tools.is_empty()
+            && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+            && responses_reasoning::persistent_model(&self.config.model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
     pub(crate) fn options(&self) -> &crate::models::GenerationOptions { &self.options }
 
     fn error_message(&self, raw: &str) -> String {
@@ -2048,6 +2079,9 @@ impl Provider {
         }
         let mut body = self.stream_body(&messages, tools)?;
         self.apply_generation_options(&mut body)?;
+        if self.persistent_turn(tools) {
+            responses_reasoning::enable_persistent(&mut body)?;
+        }
         let keep_items = self.protocol == Protocol::Responses;
         if self.keeps_response_reasoning() {
             body["include"] = json!(["reasoning.encrypted_content"]);
@@ -2105,6 +2139,8 @@ impl Provider {
         let mut messages = messages.to_vec();
         if self.protocol != Protocol::Responses {
             responses_reasoning::clear_for_other_protocols(&mut messages);
+        } else if !self.persistent_turn(tools) {
+            responses_reasoning::strip_timing_replay(&mut messages);
         }
         let mut body = match self.protocol {
             Protocol::OpenAi => {
@@ -2620,6 +2656,9 @@ impl Provider {
             // Routine renewal can change the credential after the caller assembled its transcript.
             self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
             let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+            if responses_reasoning::expired(&wire["input"], (self.clock)()) {
+                return Err(ProviderFailure::new(FailureKind::Permanent, responses_reasoning::expired_message()).into());
+            }
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
@@ -2691,7 +2730,7 @@ impl Provider {
         if self.protocol == Protocol::Responses {
             if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction");
+                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction" && !responses_reasoning::is_timing(item));
                 for item in input {
                     if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
                 }

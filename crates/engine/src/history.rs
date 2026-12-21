@@ -28,7 +28,7 @@ impl ProviderContinuation {
         if let Some(saved) = continuation {
             saved.reasoning_content.clear();
             saved.parts.retain(|part| !matches!(part,
-                crate::provider::ResponsePart::Reasoning { .. } | crate::provider::ResponsePart::Checkpoint { .. }));
+                crate::provider::ResponsePart::Reasoning { .. } | crate::provider::ResponsePart::Checkpoint { .. } | crate::provider::ResponsePart::Timing { .. }));
             if saved.parts.is_empty() { *continuation = None; }
         }
     }
