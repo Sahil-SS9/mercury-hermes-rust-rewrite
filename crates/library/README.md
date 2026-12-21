@@ -180,6 +180,13 @@ IDs of its own compression segments. An imported chat keeps the source start
 time and latest activity when dated. The archive records the import time
 separately. A worker's later messages cannot move its parent up the list.
 
+For a batch, pass the last ID of each selected chain from `UpstreamHistory::conversations()`
+to `Library::import_upstream_batch` with the same snapshot and an optional project ID.
+Each conversation commits separately. The active chat and selected project stay unchanged.
+`BatchImportReport` counts new copies, existing copies and failures, records the first
+failure and lists each conversion warning once. Retrying keeps existing chats in their
+original projects.
+
 Preview, search and import use the original `created_source` when available,
 even when a worker was relabelled as a chat. An explicit `_chat_adopted`
 marker lets the adopted segment continue a chat. Its new workers remain

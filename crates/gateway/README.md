@@ -145,6 +145,19 @@ To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
 
+### Import local session history
+
+Use the [local importer](src/owner/cli/import_sessions.rs) to copy all conversations from a selected history file. Both launchers run it without starting a gateway or contacting a model.
+
+```sh
+mercury-gateway import-sessions --all "/path/to/state.db" --data-dir "/path/to/mercury-profile" --json
+mercury gateway import-sessions --all "/path/to/state.db" --project PROJECT_ID
+```
+
+Omit `--data-dir` to use the current local profile. New copies go into the specified existing project or into chats without a workspace. The command leaves existing copies and the active chat alone. See the [snapshot and conversion limits](../library/README.md#manual-hermes-import).
+
+With `--json` a completed batch prints `imported`, `already_imported`, `failed`, `first_failure` and `warnings`. Any failed conversation makes the command exit nonzero after printing the report. Fix the source or destination problem and repeat the command to retry. An unreadable database fails before the batch begins.
+
 ### Install and update a profile distribution
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.

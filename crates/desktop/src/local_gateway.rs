@@ -14,6 +14,51 @@ use iced::{
 use serde_json::{Value, json};
 use std::{fmt, path::PathBuf, time::Duration};
 
+#[cfg(windows)]
+pub(super) fn attach_cli_console(role: Option<&str>) {
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        },
+    };
+    // The GUI executable can start without a console. Preserve inherited pipes and files.
+    let [missing_output, missing_error] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+        let handle = unsafe { GetStdHandle(stream) };
+        [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
+    });
+    if gateway_cli_needs_console(role, std::env::args_os().nth(2).as_deref(), missing_output, missing_error) {
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
+#[cfg(any(windows, test))]
+fn gateway_cli_needs_console(role: Option<&str>, action: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
+    let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
+    matches!(command, Some("status" | "drain" | "import-sessions" | "-h" | "--help" | "-V" | "--version"))
+        && missing_output && missing_error
+}
+
+#[test]
+fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
+    for command in ["status", "drain", "import-sessions", "--help", "--version", "run", "host"] {
+        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = match command {
+                "status" | "drain" | "import-sessions" | "--help" | "--version" => missing_output && missing_error,
+                _ => false,
+            };
+            assert_eq!(
+                gateway_cli_needs_console(Some("gateway"), Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
+                expected,
+                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
+            );
+        }
+    }
+    assert!(!gateway_cli_needs_console(Some("gateway"), None, true, true));
+    assert!(gateway_cli_needs_console(Some("--version"), None, true, true));
+    assert!(!gateway_cli_needs_console(Some("--help"), None, false, true));
+}
+
 #[derive(Clone)]
 pub enum Action {
     Start,

@@ -8,14 +8,22 @@ Try Mercury with a chat you already have, without replacing your Hermes installa
 
 ## Overview
 
-Mercury’s desktop can copy individual chats from a Hermes history database. It leaves the original alone. The copy is independent: new messages in either app won’t show up in the other.
+Mercury can copy one chat, a set of search results or every conversation in a Hermes history database. The original stays unchanged. New messages in either app won’t show up in the other.
 
 ## Try it alongside Hermes
 
 1. [Download the latest stable Mercury release](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest). On macOS, use the DMG to install `Mercury.app` beside `Hermes.app`; the legacy ZIP uses the old app name.
 2. Finish any active Hermes turn. In Mercury’s local desktop, open **Import sessions** from the sidebar. Choose the original `state.db` from the Hermes profile you want to copy, then select **Read history**. The default is usually `~/.hermes/state.db` on macOS and Linux or `%LOCALAPPDATA%/hermes/state.db` on Windows. Named and custom profiles have their own [Hermes home](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/developer-guide/session-storage.md).
-3. If you want the copy attached to a Mercury project, select that project before importing. Find the conversation, select **Import**, and check any warnings. Then select **Open imported chat**.
+3. Choose a Mercury project first if you want to attach the copies to it. Select **Import all** for the entire list. With a search active, **Import matching** copies every match, even beyond the first 150 shown. For one conversation, select **Import** beside it, review any warnings and select **Open imported chat**.
 4. [Connect a provider](first-chat.md#connect-a-provider-and-send-a-message) before sending a new message. Check the copied conversation and the selected workspace first.
+
+## Import all sessions from chat or the command line
+
+In a local desktop chat, send `import all sessions from ~/.hermes/state.db` as a message by itself. Use the full path to your own file or a path starting with `~/`. Mercury opens the import panel and copies the conversations locally. The command works without a provider and keeps the path out of the model request.
+
+An agent with local shell access can run `mercury gateway import-sessions --all "/path/to/state.db" --json`. See the [standalone CLI and destination options](../crates/gateway/README.md#import-local-session-history).
+
+Check the totals for new, previously imported and failed conversations. A failed copy leaves the successful copies in place. After fixing the problem, read the file again and retry. Mercury keeps your existing copies and their edits.
 
 ## What the desktop copies
 

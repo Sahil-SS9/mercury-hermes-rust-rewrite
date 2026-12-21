@@ -3,7 +3,7 @@
 use crate::i18n::tr;
 use crate::appearance::text;
 use mercury_library::{
-    UpstreamHistory, UpstreamSession, ImportReport, Library, Project, SessionSummary,
+    BatchImportReport, UpstreamHistory, UpstreamSession, ImportReport, Library, Project, SessionSummary,
 };
 use iced::{
     Element, Font, Length, Padding, Task, Theme,
@@ -20,8 +20,21 @@ const VISIBLE_SESSIONS: usize = 150;
 #[derive(Clone)]
 pub(crate) struct LoadedSource {
     history: Arc<Mutex<UpstreamHistory>>,
-    conversations: Vec<Vec<UpstreamSession>>,
+    conversations: Arc<Vec<Vec<UpstreamSession>>>,
     path: PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) enum Outcome {
+    Single(Box<ImportReport>),
+    Batch(BatchImportReport),
+}
+
+#[derive(Clone)]
+pub(crate) enum Selection {
+    Single(String),
+    Matching,
+    File(String),
 }
 
 #[derive(Clone)]
@@ -32,8 +45,8 @@ pub(crate) enum Message {
     Load,
     Loaded(Result<LoadedSource, String>),
     Search(String),
-    Import(String),
-    Imported(Box<Result<ImportReport, String>>),
+    Import(Selection),
+    Imported(Result<Outcome, String>),
     OpenImported,
     Clear,
 }
@@ -64,10 +77,51 @@ pub(crate) struct ImportPanel {
     working: Option<&'static str>,
     importing: Option<String>,
     error: Option<String>,
-    result: Option<ImportReport>,
+    result: Option<Outcome>,
 }
 
 impl ImportPanel {
+    pub(crate) fn busy(&self) -> bool {
+        self.working.is_some()
+    }
+
+    fn start_import(
+        &mut self,
+        selection: Selection,
+        library: Option<Library>,
+        project_id: Option<String>,
+    ) -> Result<Task<Message>, String> {
+        let library = library.ok_or_else(|| tr("Your chat library is unavailable. Reopen the app and retry.").to_owned())?;
+        self.result = None;
+        self.error = None;
+        if let Selection::File(path) = selection {
+            self.source = None;
+            self.query.clear();
+            self.path = path;
+            let file = expand_path(&self.path);
+            self.working = Some(tr("Copying conversations…"));
+            return Ok(copy_task(move || {
+                load_source(&file)?.copy_matching(&library, project_id.as_deref(), "")
+            }));
+        }
+        let source = self.source.clone().ok_or_else(|| tr("Open a history file first.").to_owned())?;
+        if let Selection::Single(id) = selection {
+            let tip = selected_tip(&source.conversations, &id)
+                .ok_or_else(|| tr("Choose a conversation from the loaded history.").to_owned())?;
+            self.importing = Some(tip.id.clone());
+            self.working = Some(tr("Copying the selected conversation…"));
+            return Ok(copy_task(move || {
+                let history = source.reader()?;
+                library.import_upstream(&history, &id, project_id.as_deref())
+                    .map(|report| Outcome::Single(Box::new(report)))
+                    .map_err(|error| crate::tr_format!("Could not import this conversation: {error:#}", "无法导入此对话：{error:#}", "無法匯入此對話：{error:#}"))
+            }));
+        }
+        let query = self.query.clone();
+        self.working = Some(tr("Copying conversations…"));
+        Ok(copy_task(move || source.copy_matching(&library, project_id.as_deref(), &query)))
+    }
+
     /// The optional summary is returned only for the explicit Open imported chat
     /// action, allowing the result and conversion warnings to be reviewed first.
     pub(crate) fn update(
@@ -76,14 +130,17 @@ impl ImportPanel {
         library: Option<Library>,
         project_id: Option<String>,
     ) -> (Task<Message>, Option<SessionSummary>) {
+        if self.busy() && !matches!(message, Message::FileChosen(_) | Message::Loaded(_) | Message::Imported(_)) {
+            return (Task::none(), None);
+        }
         match message {
-            Message::PathChanged(path) if self.working.is_none() => {
+            Message::PathChanged(path) => {
                 self.path = path;
                 self.source = None;
                 self.error = None;
                 self.result = None;
             }
-            Message::Browse if self.working.is_none() => {
+            Message::Browse => {
                 self.working = Some(tr("Choosing a history file…"));
                 self.error = None;
                 return (
@@ -111,7 +168,7 @@ impl ImportPanel {
                     Err(error) => self.error = Some(error),
                 }
             }
-            Message::Load if self.working.is_none() => {
+            Message::Load => {
                 if self.path.trim().is_empty() {
                     self.error =
                         Some(tr("Choose a state.db file or enter its full path.").into());
@@ -147,64 +204,26 @@ impl ImportPanel {
                 }
             }
             Message::Search(query) => self.query = query,
-            Message::Import(id) if self.working.is_none() => {
-                let Some(library) = library else {
-                    self.error =
-                        Some(tr("Your chat library is unavailable. Reopen the app and retry.").into());
-                    return (Task::none(), None);
-                };
-                let Some(source) = &self.source else {
-                    self.error = Some(tr("Open a history file first.").into());
-                    return (Task::none(), None);
-                };
-                let Some(tip) = selected_tip(&source.conversations, &id) else {
-                    self.error = Some(tr("Choose a conversation from the loaded history.").into());
-                    return (Task::none(), None);
-                };
-                let history = Arc::clone(&source.history);
-                self.importing = Some(tip.id.clone());
-                self.working = Some(tr("Copying the selected conversation…"));
-                self.error = None;
-                self.result = None;
-                return (
-                    Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                let source = history.lock().map_err(|_| tr("History reader is unavailable. Read the selected file again.").to_owned())?;
-                                library.import_upstream(&source, &id, project_id.as_deref())
-                                    .map_err(|error| crate::tr_format!("Could not import this conversation: {error:#}", "无法导入此对话：{error:#}", "無法匯入此對話：{error:#}"))
-                            })
-                            .await
-                            .map_err(|error| crate::tr_format!("Could not copy history: {error}", "无法复制历史记录：{error}", "無法複製歷史記錄：{error}"))
-                            .and_then(|result| result)
-                        },
-                        |result| Message::Imported(Box::new(result)),
-                    ),
-                    None,
-                );
+            Message::Import(selection) => {
+                match self.start_import(selection, library, project_id) {
+                    Ok(task) => return (task, None),
+                    Err(error) => self.error = Some(error),
+                }
             }
             Message::Imported(result) => {
                 self.working = None;
                 self.importing = None;
-                match *result {
+                match result {
                     Ok(report) => self.result = Some(report),
                     Err(error) => self.error = Some(error),
                 }
             }
             Message::OpenImported => {
-                return (
-                    Task::none(),
-                    self.result.as_ref().map(|report| report.session.clone()),
-                );
+                if let Some(Outcome::Single(report)) = &self.result {
+                    return (Task::none(), Some(report.session.clone()));
+                }
             }
-            Message::Clear if self.working.is_none() => {
-                *self = Self::default();
-            }
-            Message::PathChanged(_)
-            | Message::Browse
-            | Message::Load
-            | Message::Import(_)
-            | Message::Clear => {}
+            Message::Clear => *self = Self::default(),
         }
         (Task::none(), None)
     }
@@ -214,7 +233,7 @@ impl ImportPanel {
         project: Option<&Project>,
         running: bool,
     ) -> Element<'a, Message> {
-        let busy = self.working.is_some();
+        let busy = self.busy();
         let destination = project
             .map(|project| crate::tr_format!("Destination workspace: {}", "目标工作区：{}", "目標工作區：{}", project.name))
             .unwrap_or_else(|| tr("Destination: chats without a workspace").into());
@@ -265,7 +284,10 @@ impl ImportPanel {
                     .width(Length::Fill),
                 );
         }
-        if let Some(report) = &self.result {
+        if let Some(Outcome::Batch(report)) = &self.result {
+            content = content.push(batch_summary(report));
+        }
+        if let Some(Outcome::Single(report)) = &self.result {
             let heading = if report.already_imported {
                 tr("This conversation is already in your library")
             } else {
@@ -310,7 +332,7 @@ impl ImportPanel {
         if let Some(source) = &self.source {
             let matches = matching_tips(&source.conversations, &self.query);
             let mut list = column![
-                text(tr("Sessions")).size(14).font(semibold()),
+                self.session_header(running, matches.len()),
                 text(crate::tr_format!(
                     "{} matching conversations · {} total", "匹配 {} 条对话，共 {} 条", "符合 {} 條對話，共 {} 條",
                     matches.len(),
@@ -369,7 +391,7 @@ impl ImportPanel {
                         row![
                             metadata,
                             button(label).on_press_maybe(
-                                (!busy && !running).then(|| Message::Import(session.id.clone()))
+                                (!busy && !running).then(|| Message::Import(Selection::Single(session.id.clone())))
                             ),
                         ]
                         .spacing(16)
@@ -402,6 +424,59 @@ impl ImportPanel {
             .height(Length::Fill)
             .into()
     }
+
+    fn session_header(&self, running: bool, matches: usize) -> Element<'_, Message> {
+        let label = if self.query.trim().is_empty() { tr("Import all") } else { tr("Import matching") };
+        let enabled = !self.busy() && !running && matches > 0;
+        row![
+            text(tr("Sessions")).size(14).font(semibold()).width(Length::Fill),
+            button(label).on_press_maybe(enabled.then_some(Message::Import(Selection::Matching))),
+        ].align_y(iced::Alignment::Center).into()
+    }
+}
+
+fn batch_summary(report: &BatchImportReport) -> Element<'_, Message> {
+    let heading = crate::tr_format!(
+        "{} imported · {} already imported · {} failed",
+        "已导入 {} 个 · 已存在 {} 个 · 失败 {} 个",
+        "已匯入 {} 個 · 已存在 {} 個 · 失敗 {} 個",
+        report.imported, report.already_imported, report.failed
+    );
+    let mut summary = column![text(heading).size(14).font(semibold())].spacing(10);
+    if let Some(error) = &report.first_failure {
+        let detail = short_label(error, 240);
+        summary = summary.push(text(crate::tr_format!(
+            "First failure: {detail}", "首个错误：{detail}", "第一個錯誤：{detail}"
+        )).size(12));
+    }
+    for warning in &report.warnings {
+        summary = summary.push(text(format!("• {warning}")).size(12).style(muted));
+    }
+    summary.into()
+}
+
+impl LoadedSource {
+    fn reader(&self) -> Result<std::sync::MutexGuard<'_, UpstreamHistory>, String> {
+        self.history.lock().map_err(|_| tr("History reader is unavailable. Read the selected file again.").to_owned())
+    }
+
+    fn copy_matching(&self, library: &Library, project: Option<&str>, query: &str) -> Result<Outcome, String> {
+        let history = self.reader()?;
+        let tips = matching_tips(&self.conversations, query);
+        let ids = tips.into_iter().map(|tip| tip.id.as_str());
+        Ok(Outcome::Batch(library.import_upstream_batch(&history, ids, project)))
+    }
+}
+
+fn copy_task(copy: impl FnOnce() -> Result<Outcome, String> + Send + 'static) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(copy)
+                .await
+                .map_err(|error| crate::tr_format!("Could not copy history: {error}", "无法复制历史记录：{error}", "無法複製歷史記錄：{error}"))?
+        },
+        Message::Imported,
+    )
 }
 
 fn semibold() -> Font {
@@ -427,9 +502,25 @@ fn load_source(path: &Path) -> Result<LoadedSource, String> {
     let path = history.database().to_owned();
     Ok(LoadedSource {
         history: Arc::new(Mutex::new(history)),
-        conversations,
+        conversations: Arc::new(conversations),
         path,
     })
+}
+
+/// Only an explicit, standalone request typed in the composer is a local command.
+pub(crate) fn command_path(prompt: &str) -> Option<&str> {
+    const PREFIX: &str = "import all sessions from ";
+    let (prefix, rest) = prompt.trim().split_at_checked(PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) || rest.contains(['\n', '\r']) {
+        return None;
+    }
+    let rest = rest.trim();
+    let path = match rest.chars().next()? {
+        quote @ ('"' | '\'' | '`') => rest.strip_prefix(quote)?.strip_suffix(quote)?,
+        _ => rest,
+    };
+    let file = Path::new(path);
+    ((file.is_absolute() || path.starts_with("~/")) && file.file_name()? == "state.db").then_some(path)
 }
 
 fn expand_path(value: &str) -> PathBuf {
@@ -473,6 +564,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_direct_request_for_a_history_file_is_a_command() {
+        let path = "~/profile with spaces/state.db";
+        assert_eq!(command_path(&format!("Import all sessions from \"{path}\"")), Some(path));
+        assert_eq!(command_path("import all sessions from ~/profile/state.db"), Some("~/profile/state.db"));
+        for prompt in [
+            "How do I import all sessions from ~/profile/state.db?",
+            "import all sessions from ~/profile/state.db and summarize them",
+            "import all sessions from ~/profile/state.db\nthen do something else",
+            "import all sessions from ~/config.json",
+            "import all sessions from state.db",
+            "import all sessions from https://example.org/state.db",
+            "how are you",
+        ] {
+            assert!(command_path(prompt).is_none(), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn batch_matches_include_conversations_beyond_the_visible_rows() {
+        let chats = (0..=VISIBLE_SESSIONS).map(|id| {
+            vec![serde_json::from_value(serde_json::json!({
+                "id":id.to_string(), "title":"A match", "source":"cli",
+                "started_at":1.0, "last_activity_at":2.0, "message_count":1,
+                "archived":false, "hidden":false, "raw":{}
+            })).unwrap()]
+        }).collect::<Vec<_>>();
+        assert_eq!(matching_tips(&chats, "match").len(), VISIBLE_SESSIONS + 1);
+    }
+
+    #[test]
     fn search_matches_earlier_segments_but_only_offers_the_selected_tip() {
         let segment = |id: &str, title: &str| -> UpstreamSession {
             serde_json::from_value(serde_json::json!({
@@ -512,7 +633,8 @@ mod tests {
         for message in [
             Message::PathChanged(sensitive.into()),
             Message::Search(sensitive.into()),
-            Message::Import(sensitive.into()),
+            Message::Import(Selection::Single(sensitive.into())),
+            Message::Import(Selection::File(sensitive.into())),
             Message::Loaded(Err(sensitive.into())),
         ] {
             assert!(!format!("{message:?}").contains(sensitive));
@@ -526,7 +648,7 @@ mod tests {
         assert!(selected.is_none());
         assert!(panel.error.as_deref().unwrap().contains("Choose"));
         assert!(panel.working.is_none());
-        let (_, selected) = panel.update(Message::Import("synthetic-id".into()), None, None);
+        let (_, selected) = panel.update(Message::Import(Selection::Single("synthetic-id".into())), None, None);
         assert!(selected.is_none());
         assert!(panel.source.is_none());
         assert!(panel.result.is_none());

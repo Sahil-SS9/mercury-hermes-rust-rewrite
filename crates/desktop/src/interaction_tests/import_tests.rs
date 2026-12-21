@@ -1,0 +1,111 @@
+use super::*;
+use crate::imports::Message as Import;
+
+fn source(dir: &Path) -> PathBuf {
+    // The engine connection refuses symlinks, including macOS's /var alias.
+    let path = dir.canonicalize().unwrap().join("state.db");
+    std::fs::File::create_new(&path).unwrap();
+    let db = mercury_engine::db::open(dir).unwrap();
+    db.execute("ATTACH DATABASE ?1 AS fixture", [path.to_str().unwrap()])
+        .unwrap();
+    db.execute_batch("
+        CREATE TABLE fixture.sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, started_at REAL);
+        CREATE TABLE fixture.messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+        INSERT INTO fixture.sessions VALUES ('a','cli','First',1), ('b','desktop','Second',2);
+        INSERT INTO fixture.messages VALUES (1,'a','user','One'), (2,'b','user','Two');
+    ").unwrap();
+    path
+}
+
+fn panel(app: &Mercury) -> Element<'_, Message> {
+    app.imports
+        .view(app.project.as_ref(), app.running)
+        .map(Message::Import)
+}
+
+#[tokio::test]
+async fn buttons_copy_the_filter_then_the_rest_of_the_same_snapshot() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path());
+    let (app, _boot) = Mercury::new();
+    let mut window = Window::from_app(app);
+    window.dispatch(Message::Import(Import::PathChanged(
+        path.display().to_string(),
+    )));
+    window.dispatch(Message::Import(Import::Load));
+    window.until(|app| !app.imports.busy()).await;
+    std::fs::rename(&path, dir.path().join("moved.db")).unwrap();
+    window.app.running = true;
+    assert!(click_label(panel(&window.app), "Import all").is_empty());
+    window.app.running = false;
+    window.dispatch(Message::Import(Import::Search("No match".into())));
+    assert!(click_label(panel(&window.app), "Import matching").is_empty());
+    window.dispatch(Message::Import(Import::Search("First".into())));
+    for (label, count) in [("Import matching", 1), ("Import all", 2)] {
+        let actions = click_label(panel(&window.app), label);
+        assert!(!actions.is_empty());
+        for action in actions {
+            window.dispatch(action);
+        }
+        assert!(window.app.imports.busy());
+        assert!(click_label(panel(&window.app), label).is_empty());
+        window.until(|app| !app.imports.busy()).await;
+        assert_eq!(window.app.sessions.len(), count);
+        window.dispatch(Message::Import(Import::Search(String::new())));
+    }
+    let labels = element_texts(panel(&window.app));
+    assert!(
+        labels
+            .iter()
+            .any(|s| s == "1 imported · 1 already imported · 0 failed")
+    );
+    assert!(!labels.iter().any(|s| s == "Open imported chat"));
+
+    for action in click_label(panel(&window.app), "Import") {
+        window.dispatch(action);
+    }
+    window.until(|app| !app.imports.busy()).await;
+    assert!(
+        element_texts(panel(&window.app))
+            .iter()
+            .any(|s| s == "Open imported chat")
+    );
+    assert_eq!(window.app.sessions.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_composer_import_uses_the_local_library_without_a_provider() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path());
+    let prompt = format!("import all sessions from {}", path.display());
+    let (app, _boot) = Mercury::new();
+    let mut window = Window::from_app(app);
+    window.app.connections.config.mode = connections::Mode::Remote;
+    window.send(&prompt);
+    assert_eq!(window.app.composer.text().trim(), prompt);
+    assert!(!window.app.imports.busy());
+    window.app.connections.config.mode = connections::Mode::Local;
+    window.app.running = true;
+    window.dispatch(Message::Submit(chat_view::Delivery::Queue));
+    assert_eq!(window.app.composer.text().trim(), prompt);
+    assert!(!window.app.imports.busy());
+    window.app.running = false;
+    window.app.draft_files.pending = 1;
+    window.send(&prompt);
+    assert!(!window.app.imports.busy());
+    assert_eq!(window.app.composer.text().trim(), prompt);
+    window.app.draft_files.pending = 0;
+    window.dispatch(Message::Submit(chat_view::Delivery::Queue));
+    assert_eq!(window.app.screen, Screen::Import);
+    assert!(window.app.imports.busy());
+    window.until(|app| !app.imports.busy()).await;
+    assert_eq!(window.app.sessions.len(), 2);
+    assert!(window.app.composer.text().trim().is_empty());
+    assert!(window.app.history.turns.is_empty() && !window.app.running);
+}

@@ -83,6 +83,8 @@ Command Code publishes no usage or balance API, so the Go-style meters are not s
 
 ## Find your chats
 
+To bring chats over from Hermes, open **Import sessions**, choose your `state.db` and select **Read history**. Use **Import all** or search and choose **Import matching**. See [Switch from Hermes](migrate-to-mercury.md) for the local chat command and what gets copied.
+
 Choose **Search chats** in the sidebar and type part of a chat title. Local search also matches session IDs and updates immediately. To search saved message text, use the native gateway’s [`session.search`](../crates/gateway/README.md#search-saved-session-history). On a hosted gateway, Mercury waits for a brief pause in typing and combines matching pages without repeating a chat. Select **Search chats** again to close the box and restore the list for your current archive filter.
 
 The sidebar keeps pinned chats in their own **Pinned** section above your agents; select **Pinned** to fold it away. Under **Agents**, the open agent's card lists its chats. Select the card to fold or show them; the fold stays with that agent. While you search, matches show even in a folded section, and the folds return when the search clears. Use **⋯** beside **Agents** to manage agents. A green dot marks the chat you have open, and each row shows how long ago it changed, with **Now** for the last minute.

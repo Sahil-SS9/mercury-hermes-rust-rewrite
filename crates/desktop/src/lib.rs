@@ -176,33 +176,6 @@ pub unsafe fn capture_launch_environment() {
     unsafe { mercury_gateway::capture_report_environment(gateway) };
 }
 
-#[cfg(any(windows, test))]
-fn gateway_cli_needs_console(role: Option<&str>, action: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
-    let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
-    matches!(command, Some("status" | "drain" | "-h" | "--help" | "-V" | "--version"))
-        && missing_output && missing_error
-}
-
-#[test]
-fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
-    for command in ["status", "drain", "--help", "--version", "run", "host"] {
-        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
-            let expected = match command {
-                "status" | "drain" | "--help" | "--version" => missing_output && missing_error,
-                _ => false,
-            };
-            assert_eq!(
-                gateway_cli_needs_console(Some("gateway"), Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
-                expected,
-                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
-            );
-        }
-    }
-    assert!(!gateway_cli_needs_console(Some("gateway"), None, true, true));
-    assert!(gateway_cli_needs_console(Some("--version"), None, true, true));
-    assert!(!gateway_cli_needs_console(Some("--help"), None, false, true));
-}
-
 /// The HUD band names itself; the app window carries the build label, so a development build can be
 /// told apart from a release at a glance (the status bar can be hidden or crowded).
 fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
@@ -262,22 +235,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let role = command.as_deref().and_then(std::ffi::OsStr::to_str);
     if matches!(role, Some("gateway" | "-h" | "--help" | "-V" | "--version")) {
         #[cfg(windows)]
-        {
-            use windows_sys::Win32::{
-                Foundation::INVALID_HANDLE_VALUE,
-                System::Console::{
-                    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-                },
-            };
-            // The GUI executable can start without a console. Preserve inherited pipes and files.
-            let [missing_output, missing_error] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
-                let handle = unsafe { GetStdHandle(stream) };
-                [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
-            });
-            if gateway_cli_needs_console(role, std::env::args_os().nth(2).as_deref(), missing_output, missing_error) {
-                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-            }
-        }
+        local_gateway::attach_cli_console(role);
         if role != Some("gateway") {
             println!("Mercury {}", updates::current());
             if matches!(role, Some("-h" | "--help")) {
@@ -1050,12 +1008,53 @@ impl Mercury {
             Message::WorkspaceMemorySynced,
         )
     }
+    fn update_import(&mut self, action: imports::Message) -> Task<Message> {
+        let finished = matches!(action, imports::Message::Imported(_));
+        let project = self.project.as_ref().map(|p| p.id.clone());
+        let (task, selected) = self.imports.update(action, self.library.clone(), project);
+        if finished {
+            self.refresh_sessions();
+        }
+        if let Some(selected) = selected && !self.running {
+            self.open_chat(selected);
+        }
+        task.map(Message::Import)
+    }
+
+    fn import_from_composer(&mut self, path: &str) -> Task<Message> {
+        if self.running {
+            self.note(tr("Finish the active response before importing a session."));
+            return Task::none();
+        }
+        if self.connections.config.mode != connections::Mode::Local || self.chat.is_remote() {
+            self.note(tr("Open a local profile first"));
+            return Task::none();
+        }
+        if self.imports.busy() || self.slash.history_busy == Some(self.run_id) {
+            self.note(tr("Wait for the chat history update to finish."));
+            return Task::none();
+        }
+        if self.draft_files.pending > 0 || !self.draft_files.files.is_empty() {
+            self.note(tr("Remove attachments before importing sessions."));
+            return Task::none();
+        }
+        self.composer = text_editor::Content::new();
+        let _ = self.save_draft();
+        self.slash.reset_picker();
+        let open = self.update(Message::Navigate(Screen::Import));
+        let copy = self.update_import(imports::Message::Import(imports::Selection::File(path.to_owned())));
+        Task::batch([open, copy])
+    }
+
     fn send(&mut self) -> Task<Message> {
         // Enter can repeat before the native attachment picker takes focus.
         if self.picking_file() {
             return Task::none();
         }
         let prompt = self.composer.text().trim().to_owned();
+        if let Some(path) = imports::command_path(&prompt) {
+            return self.import_from_composer(path);
+        }
         self.send_prompt(prompt, true)
     }
     /// The composer's two sends: Queue waits for the reply to finish, Interrupt replaces the
@@ -1071,14 +1070,14 @@ impl Mercury {
     }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
         let prompt = self.composer.text().trim().to_owned();
-        if delivery == chat_view::Delivery::Interrupt && self.running {
+        if !self.running || imports::command_path(&prompt).is_some() { return self.send(); }
+        if delivery == chat_view::Delivery::Interrupt {
             if !self.can_interrupt() {
                 self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
                 return Task::none();
             }
             return self.submit_gateway_interrupt(prompt);
         }
-        if !self.running { return self.send(); }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
         self.submit_gateway(prompt)
     }
@@ -2206,12 +2205,7 @@ impl Mercury {
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
             Message::Git(action) => return self.git.update(action).map(Message::Git),
-            Message::Import(action) => {
-                let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
-                self.refresh_sessions();
-                if let Some(selected) = selected && !self.running { self.open_chat(selected); }
-                return task.map(Message::Import);
-            }
+            Message::Import(action) => return self.update_import(action),
             Message::ProjectDiscovery(action) => {
                 let (task, selected) = self.project_discovery.update(action, self.projects.clone());
                 let mut tasks = vec![task.map(Message::ProjectDiscovery)];
