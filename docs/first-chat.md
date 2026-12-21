@@ -31,7 +31,7 @@ The interface language does not select a model region or change where your messa
 
 Long chats open at the latest exchange. Select **Show earlier messages** at the top to read back through the chat. **Show newer messages** moves forward a page and **Jump to latest** returns to the live reply. The window keeps a small section on screen while the full conversation stays saved.
 
-You can choose a different model or reasoning effort during a reply for your next message.
+You can choose a different model or reasoning effort during a reply for your next message. While the model picker is open, Mercury batches incoming text behind it to keep the menu responsive. Closing the picker restores the usual update rate. Live voice stays immediate.
 
 The model picker keeps the list it last showed. Opening it draws that list immediately and, once the list is five minutes old, asks the selected provider once for a newer one without moving the current model, the search text or the keyboard focus. A gateway that reports a changed catalog (`model_catalog.changed`) makes an open picker re-read its list in place and marks a closed picker's list stale so the next open refreshes it; automatic refreshes leave the remote provider and route alone. An explicit refresh only sends a changed route, and saving a provider record the gateway already has announces nothing. A failed refresh keeps the cached rows, waits five minutes before the next open tries again, and the **Refresh** control asks again immediately. Mercury only asks the desktop's own provider connection, so opening the picker never dials a gateway or wakes another machine.
 

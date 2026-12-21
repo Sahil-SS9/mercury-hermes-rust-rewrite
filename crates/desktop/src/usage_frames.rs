@@ -27,7 +27,9 @@ use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, U
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The journal lives beside the share answer, in this profile's own data folder.
@@ -315,10 +317,6 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn load() -> Self {
-        Self::open(super::usage_stats::path(), Utc::now())
-    }
-
     /// Load a profile's scope: its share answer, its open day and its pending days.
     pub(super) fn open(scope: Option<PathBuf>, now: DateTime<Utc>) -> Self {
         let sharing = scope.as_deref().is_some_and(super::usage_stats::shared);
@@ -334,12 +332,7 @@ impl State {
         self.sharing
     }
 
-    /// Re-read the scope. Switching profiles loads the new profile's state (the old scope's journal is
-    /// left untouched); revoking consent drops this one.
-    pub(super) fn reload(&mut self) {
-        self.reload_at(super::usage_stats::path(), Utc::now());
-    }
-
+    /// Switching profiles leaves the old journal untouched. Revoking consent drops this one.
     pub(super) fn reload_at(&mut self, scope: Option<PathBuf>, now: DateTime<Utc>) {
         if scope != self.scope {
             *self = Self::open(scope, now);
@@ -575,20 +568,54 @@ impl State {
     }
 }
 
-/// Receives the redraw iced broadcasts after it has drawn the frame; the instant is the frame's start.
-fn frame_event(event: iced::Event, _status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
-    match event {
-        iced::Event::Window(iced::window::Event::RedrawRequested(started)) => {
-            Some(Message::UsageFrames(Action::Frame { window, started, seen: Instant::now() }))
-        }
-        _ => None,
+/// The raw listener and the window share one collector. Sending a message for a redraw would
+/// make iced rebuild the window and request another redraw, even when the user is idle.
+#[derive(Clone)]
+pub(super) struct Collector(Arc<Mutex<State>>);
+
+impl Hash for Collector {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl Collector {
+    pub(super) fn load() -> Self {
+        Self(Arc::new(Mutex::new(State::open(super::usage_stats::path(), Utc::now()))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn reload(&mut self) {
+        let scope = super::usage_stats::path();
+        self.lock().reload_at(scope, Utc::now());
+    }
+
+    pub(super) fn tick(&self, visible: bool) {
+        self.lock().tick(Utc::now(), visible);
+    }
+
+    fn listen(&self, main: Option<iced::window::Id>, minimized: bool) -> iced::Subscription<Message> {
+        iced::event::listen_raw(|event, _, window| match event {
+            iced::Event::Window(iced::window::Event::RedrawRequested(started)) => {
+                Some((window, started, Instant::now()))
+            }
+            _ => None,
+        })
+        .with((self.clone(), main, minimized))
+        .filter_map(|((collector, main, minimized), (window, started, seen))| {
+            if main == Some(window) {
+                collector.lock().observe(Utc::now(), !minimized, started, seen);
+            }
+            None
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Action {
-    /// A frame this window drew: the redraw started at `started` and reached this window at `seen`.
-    Frame { window: iced::window::Id, started: Instant, seen: Instant },
     /// The minute beat: visible time, the day boundary and the journal.
     Tick,
     /// The hourly beat: report finished days, apart from the daily activity package.
@@ -605,7 +632,7 @@ pub(super) fn subscription(app: &Mercury) -> iced::Subscription<Message> {
     iced::Subscription::batch([
         iced::time::every(TICK).map(|_| Message::UsageFrames(Action::Tick)),
         iced::time::every(DELIVER).map(|_| Message::UsageFrames(Action::Deliver)),
-        iced::event::listen_raw(frame_event),
+        app.usage_frames.listen(app.webview.window, app.minimized),
     ])
 }
 
@@ -625,13 +652,9 @@ pub(super) async fn post(scope: &Path, day: &Day, attempt: &str, url: &str, now:
 pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
     let now = Utc::now();
     match action {
-        Action::Frame { window, started, seen } => {
-            let visible = !app.minimized && app.webview.window == Some(window);
-            app.usage_frames.observe(now, visible, started, seen);
-        }
         Action::Tick => {
             let visible = !app.minimized;
-            app.usage_frames.tick(now, visible);
+            app.usage_frames.tick(visible);
             // The window reports minimization where the platform supports it; re-read it on the beat so
             // a minimized interval is never credited as foreground time.
             if let Some(main) = app.webview.window {
@@ -641,12 +664,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
             }
         }
         Action::Deliver => {
-            if app.usage_frames.sending || cfg!(test) {
+            let mut frames = app.usage_frames.lock();
+            if frames.sending || cfg!(test) {
                 return iced::Task::none();
             }
-            let Some((day, attempt)) = app.usage_frames.claim(now) else { return iced::Task::none() };
-            let Some(scope) = app.usage_frames.scope.clone() else { return iced::Task::none() };
-            app.usage_frames.sending = true;
+            let Some((day, attempt)) = frames.claim(now) else { return iced::Task::none() };
+            let Some(scope) = frames.scope.clone() else { return iced::Task::none() };
+            frames.sending = true;
             return iced::Task::perform(
                 async move {
                     let result = post(&scope, &day, &attempt, super::usage_stats::ENDPOINT, now).await;
@@ -656,8 +680,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
             );
         }
         Action::Sent { day, attempt, result } => {
-            app.usage_frames.sending = false;
-            let outcome = if result.is_ok() { app.usage_frames.accept(&day, &attempt, now) } else { app.usage_frames.release(&day, &attempt) };
+            let mut frames = app.usage_frames.lock();
+            frames.sending = false;
+            let outcome = if result.is_ok() { frames.accept(&day, &attempt, now) } else { frames.release(&day, &attempt) };
+            drop(frames);
             if let Err(error) = outcome {
                 app.error(error);
             }
@@ -938,31 +964,41 @@ mod tests {
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
-            app.usage_frames = State::load();
+            app.usage_frames = Collector::load();
             let main = iced::window::Id::unique();
             app.webview.window = Some(main);
             app.minimized = false;
 
-            // iced hands the redraw to raw subscriptions after it has drawn the frame; the event
-            // carries the frame's start and this window captures the moment it arrives.
-            let (started, _seen) = frame(120);
-            let event = iced::Event::Window(iced::window::Event::RedrawRequested(started));
-            let message = frame_event(event, iced::event::Status::Ignored, main).unwrap();
-            let _ = app.update(message);
-            assert_eq!(app.usage_frames.live.frames.get("100ms_to_250ms"), Some(&1), "the main window's frame is counted once");
-            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1, "the 120 ms frame is in one bucket");
-
-            // The HUD, quick entry and pet windows are other windows, not the desktop being measured.
-            let (started, seen) = frame(120);
-            let _ = app.update(Message::UsageFrames(Action::Frame { window: iced::window::Id::unique(), started, seen }));
-            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1);
-
-            // A minimized window has no foreground frames, even while it redraws.
+            redraw(&app, main, 1);
+            assert!(app.usage_frames.lock().live.frames.is_empty());
+            redraw(&app, main, 120);
+            assert_eq!(app.usage_frames.lock().live.frames.get("100ms_to_250ms"), Some(&1));
+            redraw(&app, iced::window::Id::unique(), 120);
             app.minimized = true;
-            let (started, seen) = frame(120);
-            let _ = app.update(Message::UsageFrames(Action::Frame { window: main, started, seen }));
-            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1);
+            redraw(&app, main, 120);
+            assert_eq!(app.usage_frames.lock().live.frames.values().sum::<u64>(), 1);
+
+            // A listener still winding down after consent was withdrawn must drop its frame.
+            app.minimized = false;
+            let _ = app.update(Message::UsageStats(crate::usage_stats::Action::Toggle(false)));
+            redraw(&app, main, 120);
+            assert_eq!(app.usage_frames.lock().live, Day::default());
         });
+    }
+
+    /// Drive the real listener to completion. Even one UI message would schedule a new draw.
+    fn redraw(app: &Mercury, window: iced::window::Id, ms: u64) {
+        use iced::advanced::subscription::{Event, into_recipes};
+        use iced::futures::{FutureExt, StreamExt, stream};
+        let listener = app.usage_frames.listen(app.webview.window, app.minimized);
+        let recipe = into_recipes(listener).pop().unwrap();
+        let input = Event::Interaction {
+            window,
+            status: iced::event::Status::Ignored,
+            event: iced::Event::Window(iced::window::Event::RedrawRequested(frame(ms).0)),
+        };
+        let output = recipe.stream(stream::iter([input]).boxed());
+        assert_eq!(output.count().now_or_never(), Some(0), "frame measurement must stay passive");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1232,10 +1268,10 @@ mod tests {
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_frames.reload();
-            assert!(app.usage_frames.sharing(), "a profile that answered Share starts collecting");
+            assert!(app.usage_frames.lock().sharing(), "a profile that answered Share starts collecting");
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
             app.usage_frames.reload();
-            assert!(!app.usage_frames.sharing(), "a profile that withdrew stops collecting");
+            assert!(!app.usage_frames.lock().sharing(), "a profile that withdrew stops collecting");
         });
     }
 
@@ -1260,14 +1296,14 @@ mod tests {
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
-            app.usage_frames = State::load();
+            app.usage_frames = Collector::load();
             app.minimized = true;
             let _ = app.update(Message::UsageFrames(Action::Tick));
-            assert!(app.usage_frames.since.is_none(), "a minimized window is not credited as visible");
+            assert!(app.usage_frames.lock().since.is_none(), "a minimized window is not credited as visible");
 
             app.minimized = false;
             let _ = app.update(Message::UsageFrames(Action::Tick));
-            assert!(app.usage_frames.since.is_some(), "a visible window's next span is credited");
+            assert!(app.usage_frames.lock().since.is_some(), "a visible window's next span is credited");
 
             app.webview.window = Some(iced::window::Id::unique());
             app.visibility_revision = 7;
@@ -1284,9 +1320,9 @@ mod tests {
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
             change(&journal_path(&file), |journal| journal.freeze(mine("2026-12-04", 60_000, &[("gte_5s", 1)]))).unwrap();
-            app.usage_frames = State::load();
+            app.usage_frames = Collector::load();
             let _ = app.update(Message::UsageFrames(Action::Deliver));
-            assert!(!app.usage_frames.sending, "no request leaves a test build");
+            assert!(!app.usage_frames.lock().sending, "no request leaves a test build");
             assert!(!read(&journal_path(&file)).claims.contains_key("2026-12-04"), "no day is claimed either");
         });
     }
@@ -1298,10 +1334,10 @@ mod tests {
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
-            app.usage_frames = State::load();
+            app.usage_frames = Collector::load();
             app.minimized = true;
             let _ = app.update(Message::Close);
-            assert!(app.usage_frames.since.is_none(), "a window closed while minimized was not visible");
+            assert!(app.usage_frames.lock().since.is_none(), "a window closed while minimized was not visible");
         });
     }
 
