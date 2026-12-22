@@ -3,7 +3,7 @@ use super::{
     server_reply,
 };
 use crate::{hosted_effects, settings::ProfileSettings};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::ACCEPT};
@@ -16,6 +16,9 @@ use std::{
     time::Duration,
 };
 use tokio::runtime::Handle;
+
+/// Longest rejection body head reported to the caller, in characters.
+const REJECTION_BODY_CHARS: usize = 300;
 
 #[derive(Clone)]
 pub(super) struct Http {
@@ -65,12 +68,63 @@ impl Http {
         })
     }
 
-    pub(super) fn check_status(&self, method: &str, status: reqwest::StatusCode) -> Result<()> {
+    fn mark_status(&self, status: reqwest::StatusCode) {
         if status == reqwest::StatusCode::NOT_FOUND && self.session.is_some() {
             self.expired.store(true, Ordering::Release);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_status(&self, method: &str, status: reqwest::StatusCode) -> Result<()> {
+        self.mark_status(status);
         ensure!(status.is_success(), "MCP {method} returned HTTP {status}");
         Ok(())
+    }
+
+    /// Reject a non-2xx reply with the server's own words: status, and the bounded head of
+    /// the body (never for an SSE stream). The body is redacted before it is cut, so a
+    /// credential that straddles the cut is still masked rather than half-leaked.
+    pub(super) async fn check_response(
+        &self,
+        method: &str,
+        mut response: Response,
+    ) -> Result<Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        self.mark_status(status);
+        let mut detail = String::new();
+        let sse = response
+            .headers()
+            .get("Content-Type")
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+        if !sse {
+            let mut raw = Vec::new();
+            while raw.len() < REJECTION_BODY_CHARS * 4 {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
+                    _ => break,
+                }
+            }
+            let mut body = String::from_utf8_lossy(&raw)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::privacy::redact(&mut body);
+            let cut = body.floor_char_boundary(REJECTION_BODY_CHARS.min(body.len()));
+            body.truncate(cut);
+            if !body.is_empty() {
+                detail = format!(": {body}");
+            }
+        }
+        bail!("MCP {method} returned HTTP {status}{detail}")
     }
 
     pub(super) fn request(&self, method: Method, version: Option<&str>) -> RequestBuilder {
@@ -154,7 +208,8 @@ impl Http {
                     .json(&reply)
                     .send()
                     .await?;
-                self.check_status("callback", response.status())?;
+                let response = self.check_response("callback", response).await?;
+                let _ = response;
             }
             if value["id"] == id && value.get("method").is_none() {
                 return Ok(value);
@@ -205,7 +260,7 @@ impl ParallelCall {
             }));
         let result = tokio::time::timeout(TOOL_TIMEOUT, async {
             let response = request.send().await?;
-            self.http.check_status(&self.method, response.status())?;
+            let response = self.http.check_response(&self.method, response).await?;
             let reply = self
                 .http
                 .read(response, self.id, &self.version, self.admission.as_ref(), Some(&self.authority))
@@ -328,6 +383,78 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "MCP response too large");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_http_rejections_report_a_redacted_bounded_body_head() {
+        use reqwest::StatusCode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+        let token = "z".repeat(320);
+        let content = format!(
+            "{{\"error\": \"{}\", \"access_token\": \"{}\"}}",
+            "x".repeat(200),
+            token
+        );
+        let server = tokio::spawn(async move {
+            let route = get(move || {
+                let content = content.clone();
+                async move {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("content-type", "application/json")],
+                        content,
+                    )
+                }
+            });
+            axum::serve(listener, Router::new().route("/mcp", route))
+                .await
+                .unwrap();
+        });
+        let client = Client::new();
+        let http = Http::new(client.clone(), url.clone(), None, vec![]);
+        let response = client.get(url).send().await.unwrap();
+        let error = http
+            .check_response("tools/call", response)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 429"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains(&token[40..80]), "a straddling secret leaked: {error}");
+        let head = error.split_once(": ").map(|(_, body)| body).unwrap_or_default();
+        assert!(head.chars().count() <= REJECTION_BODY_CHARS, "{head}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_sse_rejection_body_is_never_read_or_reported() {
+        use reqwest::StatusCode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let route = get(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    [("content-type", "text/event-stream")],
+                    "data: {\"error\":\"stream-body\"}\n\n",
+                )
+            });
+            axum::serve(listener, Router::new().route("/mcp", route))
+                .await
+                .unwrap();
+        });
+        let client = Client::new();
+        let http = Http::new(client.clone(), url.clone(), None, vec![]);
+        let response = client.get(url).send().await.unwrap();
+        let error = http
+            .check_response("tools/call", response)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "MCP tools/call returned HTTP 502 Bad Gateway");
+        assert!(!error.contains("stream-body"), "{error}");
         server.abort();
     }
 }
