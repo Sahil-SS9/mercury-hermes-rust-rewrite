@@ -54,6 +54,12 @@ async fn respond(
             json!({"background":true,
             "tasks":[{"goal":"report the evidence", "context":"original owner"}]}),
         )
+    } else if prompt == "foreground" {
+        tool(
+            "spawn-1",
+            "delegate_task",
+            json!({"tasks":[{"goal":"report the evidence", "context":"waiting owner"}]}),
+        )
     } else if let Some(id) = prompt.strip_prefix("continue ") {
         tool(
             "resume-1",
@@ -250,6 +256,78 @@ async fn explicit_continuation_reopens_the_child_once() {
 #[tokio::test]
 async fn automatic_continuation_uses_the_same_committed_read() {
     reopen(true).await;
+}
+
+/// Stop a parent turn while its foreground child waits on its model, by cancelling the turn or
+/// dropping it, and inspect the ledger as soon as the parent returns, without yielding.
+async fn stop_a_waiting_foreground_child(cancel_turn: bool) {
+    let server = Server::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture-route-key".into(),
+        model: "local-model".into(),
+        ..Default::default()
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .with_state(server.clone());
+    let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let folder = root.join("worktree");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("evidence.txt"), "original-evidence").unwrap();
+    settings(root, false);
+    let parent = root.join("sessions").join("owner");
+    let mut owner = Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    let controls = owner.delegation_controls();
+    let cancel = CancellationToken::new();
+    let (events, _rx) = async_channel::unbounded();
+    let mut turn = Box::pin(owner.turn(config, "foreground".into(), events, cancel.clone()));
+    let waiting = timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut turn => panic!("the parent returned before its child waited: {result:?}"),
+            () = server.committed.notified() => {}
+        }
+    });
+    waiting.await.expect("the child never reached its model");
+    let id = controls.list(None)[0].id.clone();
+    assert!(controls.accepting_steer(&id), "{:?}", controls.list(None));
+    if cancel_turn {
+        cancel.cancel();
+        timeout(Duration::from_secs(10), &mut turn).await.unwrap().unwrap();
+    }
+    drop(turn);
+    let rows = controls.list(None);
+    assert_eq!(rows[0].status, "interrupted", "{rows:?}");
+    // The child shares its parent's token. On another worker it may see the cancellation and
+    // settle with its own answer first, so only a current-thread runtime fixes which path wins.
+    let flavor = tokio::runtime::Handle::current().runtime_flavor();
+    if flavor == tokio::runtime::RuntimeFlavor::CurrentThread {
+        assert_eq!(rows[0].summary.as_deref(), Some("The parent stopped waiting for this child."));
+    }
+    assert!(!controls.accepting_steer(&id));
+    assert!(!controls.steer(&id, "too late".into()));
+    // Nothing the child held keeps the conversation open after its parent is gone.
+    drop(owner);
+    Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    service.abort();
+}
+
+#[tokio::test]
+async fn a_cancelled_parent_settles_its_foreground_child_before_it_returns() {
+    stop_a_waiting_foreground_child(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_parent_settles_its_foreground_child_on_a_threaded_runtime() {
+    stop_a_waiting_foreground_child(true).await;
+}
+
+#[tokio::test]
+async fn a_dropped_parent_settles_its_foreground_child_before_the_drop_returns() {
+    stop_a_waiting_foreground_child(false).await;
 }
 
 fn interrupted() -> (tempfile::TempDir, DelegationControls, Progress) {
