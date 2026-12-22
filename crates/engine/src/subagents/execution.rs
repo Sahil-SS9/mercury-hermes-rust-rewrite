@@ -91,7 +91,13 @@ where
         *slot = None;
         std::task::Poll::Ready(Some(output))
     }));
-    match task.join_next().await? {
+    joined(task.join_next().await?)
+}
+
+/// What the parent gets from the polling task: its output, or `None` when the runtime cancelled
+/// it. A panic in the work resumes in the parent.
+fn joined<T>(result: Result<Option<T>, tokio::task::JoinError>) -> Option<T> {
+    match result {
         Ok(output) => output,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => None,
@@ -510,6 +516,16 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(*error.into_panic().downcast::<&str>().unwrap(), "the child turn panicked");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_polling_task_gives_the_parent_none_without_a_panic() {
+        let pending = tokio::spawn(std::future::pending::<Option<()>>());
+        pending.abort();
+        let result = pending.await;
+        assert!(result.as_ref().is_err_and(tokio::task::JoinError::is_cancelled));
+        let returned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| joined(result)));
+        assert!(matches!(returned, Ok(None)), "a cancelled join must return None, not unwind");
     }
 
     /// Work whose first poll announces itself, then holds the slot until it is released.
