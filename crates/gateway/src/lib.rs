@@ -3013,6 +3013,12 @@ impl Shared {
         } else {
             "desktop"
         });
+        // Wire clients name the Desktop surface `desktop` or `webui`; both create
+        // exactly what `gui` creates, so normalize before storing the session source.
+        let source = match source {
+            "desktop" | "webui" => "gui",
+            other => other,
+        };
         if peer.member.is_some() && !matches!(source, "gui" | "desktop" | "webui" | "cli" | "tui") {
             return Err(teams::denied());
         }
