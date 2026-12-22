@@ -1236,7 +1236,9 @@ impl Session {
                 if !streamed && let Err(error) = &reply && provider::is_byte_cap(error) == Some(true) {
                     match context::image_shrink::body_cap_step(&mut self.image_shrinks, &mut messages, &provider, error, &mut shrink_attempts) {
                         context::image_shrink::BodyCapStep::Retry => { hosted_effects::check()?; continue; }
-                        context::image_shrink::BodyCapStep::Fail(reason) => return Err(anyhow::anyhow!(reason)),
+                        context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
+                            return Err(anyhow::anyhow!(context::image_shrink::single_turn_too_large_message(error)));
+                        }
                         context::image_shrink::BodyCapStep::Compact => {}
                     }
                     if !retried {
@@ -1251,7 +1253,7 @@ impl Session {
                         let after = context::image_shrink::wire_bytes(&mut messages, &self.image_shrinks, &provider);
                         if context::image_shrink::compaction_reduced(before, after, error) { continue; }
                     }
-                    return Err(anyhow::anyhow!(context::image_shrink::REQUEST_TOO_LARGE));
+                    return Err(anyhow::anyhow!(context::image_shrink::request_too_large_message(error)));
                 }
                 if !streamed && !retried {
                     if let Err(error) = &reply && context::is_overflow(error) {

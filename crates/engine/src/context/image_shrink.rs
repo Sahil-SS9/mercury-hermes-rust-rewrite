@@ -37,12 +37,42 @@ const MAX_ENCODE_STEPS: u8 = 8;
 const JPEG_QUALITY: u8 = 80;
 const JPEG_PREFIX: &str = "data:image/jpeg;base64,";
 
+/// Describe a parsed limit in the largest binary unit that divides it exactly.
+fn describe_limit(limit: usize) -> String {
+    if limit % (1024 * 1024) == 0 {
+        format!("{} MB", limit / (1024 * 1024))
+    } else if limit % 1024 == 0 {
+        format!("{} KB", limit / 1024)
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
+/// The status and parsed cap from a byte-cap refusal, without echoing the provider's text.
+fn limit_detail(error: &anyhow::Error) -> String {
+    let status = crate::provider::error_status(error);
+    let limit = parse_payload_limit_bytes(&format!("{error:#}"));
+    let mut detail = Vec::new();
+    if let Some(status) = status { detail.push(format!("HTTP {status}")); }
+    if let Some(limit) = limit { detail.push(format!("limit {}", describe_limit(limit))); }
+    if detail.is_empty() { String::new() } else { format!(" ({})", detail.join(", ")) }
+}
+
 /// A turn whose single newest user message alone reaches the provider's declared byte cap.
-pub(crate) const SINGLE_TURN_TOO_LARGE: &str =
-    "This message alone exceeds the provider's request size limit, so older context was not compressed. Shorten it or attach fewer images.";
+pub(crate) fn single_turn_too_large_message(error: &anyhow::Error) -> String {
+    format!(
+        "This message alone exceeds the provider's request size limit{}, so older context was not compressed. Shorten it or attach fewer images.",
+        limit_detail(error),
+    )
+}
+
 /// A request that stays over the byte cap after reducing inline images and older context.
-pub(crate) const REQUEST_TOO_LARGE: &str =
-    "This request is too large for the provider even after reducing its inline images and older context. Shorten the message or start a new conversation.";
+pub(crate) fn request_too_large_message(error: &anyhow::Error) -> String {
+    format!(
+        "This request is too large for the provider even after reducing its inline images and older context{}. Shorten the message or start a new conversation.",
+        limit_detail(error),
+    )
+}
 
 static BYTE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(\d+(?:\.\d+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b").expect("byte size")
@@ -455,8 +485,17 @@ pub(crate) enum BodyCapStep {
     Retry,
     /// No image recovery is left; the caller may compact once and resend.
     Compact,
-    /// The request cannot fit; fail the turn with this message instead of compressing.
-    Fail(&'static str),
+    /// The newest user message alone reaches the declared cap; fail without compacting.
+    SingleTurnTooLarge,
+}
+
+fn payload_image_target_bytes(
+    lengths: &[usize],
+    total_serialized_bytes: usize,
+    error_msg: &str,
+    attempts: u8,
+) -> Option<usize> {
+    compute_payload_image_target_bytes(lengths, total_serialized_bytes, error_msg, attempts > 0)
 }
 
 /// Decide the next recovery step for a request the provider refused for its size in bytes.
@@ -472,7 +511,7 @@ pub(crate) fn body_cap_step(
         let total = serialized_bytes(messages);
         let slots = image_slots(messages);
         let lengths: Vec<usize> = slots.iter().map(|(_, url)| url.len()).collect();
-        if let Some(target) = compute_payload_image_target_bytes(&lengths, total, &text, *attempts > 0) {
+        if let Some(target) = payload_image_target_bytes(&lengths, total, &text, *attempts) {
             *attempts += 1;
             let active: Vec<String> = slots.into_iter().map(|(_, url)| url).collect();
             if let Some(replacements) = shrink_pass(messages, target) {
@@ -481,7 +520,7 @@ pub(crate) fn body_cap_step(
             }
         }
     }
-    if single_turn_exceeds(messages, &text) { return BodyCapStep::Fail(SINGLE_TURN_TOO_LARGE); }
+    if single_turn_exceeds(messages, &text) { return BodyCapStep::SingleTurnTooLarge; }
     BodyCapStep::Compact
 }
 
@@ -1021,6 +1060,67 @@ mod tests {
     }
 
     #[test]
+    fn payload_image_target_bytes_uses_the_aggressive_formula_from_the_second_attempt() {
+        let lengths = [8_000_000, 10_000_000];
+        let error = "Request in excess of 10MB. That's too big.";
+        assert_eq!(payload_image_target_bytes(&lengths, 18_001_000, error, 0), Some(3_669_516));
+        assert_eq!(payload_image_target_bytes(&lengths, 18_001_000, error, 1), Some(786_432));
+        assert_eq!(payload_image_target_bytes(&lengths, 18_001_000, error, 2), Some(786_432));
+    }
+
+    #[test]
+    fn terminal_byte_cap_messages_keep_status_and_parsed_limit() {
+        for (limit, expected) in [
+            (10 * 1024 * 1024, "10 MB"),
+            (512 * 1024, "512 KB"),
+            (1536 * 1024, "1536 KB"),
+            (70_000, "70000 bytes"),
+        ] {
+            assert_eq!(describe_limit(limit), expected);
+        }
+        let both = crate::provider::provider_error(&json!({
+            "status":413, "error":{"message":"Request in excess of 10MB. That's too big."}
+        }));
+        assert_eq!(
+            single_turn_too_large_message(&both),
+            "This message alone exceeds the provider's request size limit (HTTP 413, limit 10 MB), so older context was not compressed. Shorten it or attach fewer images.",
+        );
+        assert_eq!(
+            request_too_large_message(&both),
+            "This request is too large for the provider even after reducing its inline images and older context (HTTP 413, limit 10 MB). Shorten the message or start a new conversation.",
+        );
+        let limit_only = anyhow::anyhow!("Request body larger than 2MB");
+        assert_eq!(
+            single_turn_too_large_message(&limit_only),
+            "This message alone exceeds the provider's request size limit (limit 2 MB), so older context was not compressed. Shorten it or attach fewer images.",
+        );
+        assert_eq!(
+            request_too_large_message(&limit_only),
+            "This request is too large for the provider even after reducing its inline images and older context (limit 2 MB). Shorten the message or start a new conversation.",
+        );
+        let status_only = crate::provider::provider_error(&json!({
+            "status":413, "error":{"message":"Payload too large"}
+        }));
+        assert_eq!(
+            single_turn_too_large_message(&status_only),
+            "This message alone exceeds the provider's request size limit (HTTP 413), so older context was not compressed. Shorten it or attach fewer images.",
+        );
+        assert_eq!(
+            request_too_large_message(&status_only),
+            "This request is too large for the provider even after reducing its inline images and older context (HTTP 413). Shorten the message or start a new conversation.",
+        );
+        let neither = anyhow::anyhow!("Request body too large");
+        assert_eq!(
+            single_turn_too_large_message(&neither),
+            "This message alone exceeds the provider's request size limit, so older context was not compressed. Shorten it or attach fewer images.",
+        );
+        assert_eq!(
+            request_too_large_message(&neither),
+            "This request is too large for the provider even after reducing its inline images and older context. Shorten the message or start a new conversation.",
+        );
+    }
+
+    #[test]
     fn single_turn_guard_finds_the_newest_user_message_against_a_declared_cap() {
         let text = "x".repeat(70_000);
         let message = json!({"role":"user","content":text});
@@ -1123,7 +1223,7 @@ mod tests {
         let mut huge = vec![json!({"role":"user","content":"x".repeat(70_000)})];
         let exact = anyhow::anyhow!("Request in excess of 70000 bytes");
         let step = body_cap_step(&mut cache, &mut huge, &route, &exact, &mut at_cap);
-        assert!(matches!(step, BodyCapStep::Fail(SINGLE_TURN_TOO_LARGE)));
+        assert!(matches!(step, BodyCapStep::SingleTurnTooLarge));
         assert_eq!(at_cap, 2, "a capped attempt budget is not incremented again");
     }
 
@@ -1138,7 +1238,7 @@ mod tests {
         ];
         let error = anyhow::anyhow!("Request in excess of 70000 bytes");
         let step = body_cap_step(&mut cache, &mut messages, &route, &error, &mut attempts);
-        assert!(matches!(step, BodyCapStep::Fail(SINGLE_TURN_TOO_LARGE)));
+        assert!(matches!(step, BodyCapStep::SingleTurnTooLarge));
         assert_eq!(attempts, 0);
         assert!(message_after_step_unchanged(&messages));
 

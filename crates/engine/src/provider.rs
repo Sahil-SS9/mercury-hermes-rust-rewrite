@@ -1206,6 +1206,11 @@ pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::BodyTooLarge)
 }
 
+/// The HTTP status of a provider refusal, when the response carried one.
+pub(crate) fn error_status(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<ProviderFailure>()?.status.map(|status| status.as_u16())
+}
+
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.

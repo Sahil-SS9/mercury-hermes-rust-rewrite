@@ -225,6 +225,7 @@ async fn a_byte_cap_that_persists_is_bounded_and_keeps_the_failed_draft() {
     let failed = session.history().turns.last().unwrap();
     let Status::Failed(reason) = &failed.status else { panic!("expected a failed turn, got {:?}", failed.status) };
     assert!(reason.contains("too large for the provider"), "{reason}");
+    assert!(reason.contains("HTTP 413, limit 10 MB"), "{reason}");
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 3, "two bounded image shrink retries and then one no-op compaction retry, got {}", requests.len());
     assert!(requests[1].0 < requests[0].0, "the shrunken retry is smaller");
@@ -270,6 +271,7 @@ async fn a_single_huge_text_turn_over_the_declared_cap_fails_fast_without_compac
     let failed = session.history().turns.last().unwrap();
     let Status::Failed(reason) = &failed.status else { panic!("expected a failed turn, got {:?}", failed.status) };
     assert!(reason.contains("message alone exceeds the provider's request size limit"), "{reason}");
+    assert!(reason.contains("HTTP 413, limit 1 MB"), "{reason}");
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 1, "no compaction retry for a single oversized message");
     let history = session.history();
