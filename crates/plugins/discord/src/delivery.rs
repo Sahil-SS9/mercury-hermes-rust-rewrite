@@ -758,7 +758,7 @@ impl HttpReply {
                 self.body["code"].as_u64(),
                 Some(40_005 | 50_045 | 50_046 | 50_110 | 50_123 | 50_146 | 400_001)
             ),
-            _ => false,
+            status => status.is_success() && caption_only(&self.body),
         };
         if generated_markdown && upload_refused {
             return Err(DeliveryResult::AttachmentNotPublished);
@@ -778,6 +778,12 @@ impl HttpReply {
         }
         call.transport_failure()
     }
+}
+
+fn caption_only(body: &Value) -> bool {
+    body["attachments"]
+        .as_array()
+        .is_some_and(|items| items.is_empty())
 }
 
 struct Rest<'a> {

@@ -1348,3 +1348,125 @@ fn discord_counts_exact_limits_and_splits_a_single_oversized_cluster_losslessly(
     }
     assert_eq!(recovered, body);
 }
+
+#[tokio::test]
+async fn caption_only_upload_response_falls_back_to_the_full_ordered_text() {
+    let root = TempDir::new().unwrap();
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
+    let route = ingress
+        .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
+        .await
+        .unwrap();
+    *fixture.upload_response.lock().await = Some(UploadResponse {
+        status: StatusCode::OK,
+        body: json!({
+            "id": "900",
+            "channel_id": "301",
+            "author": {"id": BOT},
+            "content": "Full reply attached.",
+            "attachments": [],
+        }),
+        pause: None,
+    });
+    let text = "Complete reply including @everyone and useful text. ".repeat(115);
+    let id = gateway
+        .send_messaging_notification(&route, "caption-only", text.clone())
+        .unwrap();
+    let upload = fixture.sent().await;
+    assert!(
+        std::str::from_utf8(&upload.bytes)
+            .unwrap()
+            .contains("filename=\"reply.md\"")
+    );
+    let mut recovered = String::new();
+    for (index, expected) in render::split_markdown(&text).iter().enumerate() {
+        let sent = fixture.sent().await;
+        assert_eq!(sent.method, Method::POST);
+        assert_eq!(sent.path, "/channels/301/messages");
+        let body: Value = serde_json::from_slice(&sent.bytes).unwrap();
+        assert_eq!(body["content"], *expected);
+        assert!(body["content"].as_str().unwrap().len() <= 2_000);
+        assert_eq!(body["nonce"], nonce(&id, (index + 1) as u32, index == 0));
+        recovered.push_str(body["content"].as_str().unwrap());
+    }
+    assert_eq!(recovered, text);
+    status(&gateway, |row| {
+        row["id"] == id && row["part"] == 0 && row["part_state"] == "skipped"
+            && row["error"] == "attachment_not_accepted"
+    })
+    .await;
+    status(&gateway, |row| row["id"] == id && row["state"] == "sent").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fixture.sent.recv())
+            .await
+            .is_err()
+    );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn forum_caption_only_upload_keeps_full_reply_in_the_single_child_thread() {
+    let root = TempDir::new().unwrap();
+    let fixture = RestFixture::start(
+        PlanOptions {
+            surface: DeliverySurface::ForumPost,
+            ..markdown_options()
+        },
+        false,
+    )
+    .await;
+    let access = AccessPolicy {
+        rooms: [("311".into(), Default::default())].into_iter().collect(),
+        ..AccessPolicy::default()
+    };
+    let (gateway, ingress) = fixture.gateway(root.path(), access).await;
+    let room = Room {
+        kind: RoomKind::Group,
+        chat: "311".into(),
+        thread: None,
+    };
+    let route = ingress
+        .verify_destination(room, chrono::Utc::now().timestamp_millis() + 60_000)
+        .await
+        .unwrap();
+    *fixture.upload_response.lock().await = Some(UploadResponse {
+        status: StatusCode::OK,
+        body: json!({
+            "id": "901",
+            "channel_id": "400",
+            "author": {"id": BOT},
+            "content": "Reply follows in this thread.",
+            "attachments": [],
+        }),
+        pause: None,
+    });
+    let text = "Long forum reply text ".repeat(240);
+    let id = gateway
+        .send_messaging_notification(&route, "forum-caption-only", text.clone())
+        .unwrap();
+    let starter = fixture.sent().await;
+    assert_eq!(starter.path, "/channels/311/threads");
+    let starter_payload: Value = serde_json::from_slice(&starter.bytes).unwrap();
+    assert_eq!(
+        starter_payload["message"]["content"],
+        "Reply follows in this thread."
+    );
+    let upload = fixture.sent().await;
+    assert_eq!(upload.path, "/channels/400/messages");
+    assert!(multipart_json(&upload.bytes).is_some());
+    for expected in render::split_markdown(&text) {
+        let sent = fixture.sent().await;
+        assert_eq!(sent.path, "/channels/400/messages");
+        let body: Value = serde_json::from_slice(&sent.bytes).unwrap();
+        assert_eq!(body["content"], expected);
+        assert!(body["content"].as_str().unwrap().len() <= 2_000);
+    }
+    status(&gateway, |row| row["id"] == id && row["state"] == "sent").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fixture.sent.recv())
+            .await
+            .is_err()
+    );
+    gateway.shutdown().await.unwrap();
+}
