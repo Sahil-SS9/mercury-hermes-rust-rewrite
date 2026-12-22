@@ -932,17 +932,26 @@ fn ago(seconds: i64) -> String {
     crate::tr_format!("{n} {unit}{} ago", "{n} {unit}{}前", "{n} {unit}{}前", crate::i18n::plural(usize::try_from(n).unwrap_or(usize::MAX)))
 }
 
+/// Whether the plugin grid shows a catalog row in this view: an installed catalog default is
+/// hidden from Market discovery, while the Installed only view keeps its controls and updates.
+/// Removing the plugin makes it discoverable again.
+fn market_row_shown(plugin: &Plugin, installed: bool, installed_only: bool) -> bool {
+    installed_only || !installed || !plugin.default
+}
+
 fn plugins(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
+    let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
+    let shown = |plugin: &Plugin| market_row_shown(plugin, installed(&plugin.name).is_some(), state.plugins_installed_only);
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-    for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
+    for plugin in state.plugin_catalog.iter().filter(|plugin| shown(plugin)) { *counts.entry(&plugin.category).or_default() += 1; }
     let stock = mercury_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
     let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
-    let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
-    let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
+    let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| shown(plugin)
+        && state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
         && (!state.plugins_installed_only || installed(&plugin.name).is_some())
         && terms.iter().all(|t| plugin.name.to_lowercase().contains(t) || plugin.description.to_lowercase().contains(t))).collect();
     let show_reliquary = stock
@@ -1217,7 +1226,41 @@ mod catalog_tests {
             name: name.into(), title: format!("{name} title"), repo: "https://github.com/example/plugin".into(),
             sha: sha.to_string().repeat(40), subdir: String::new(),
         };
-        Plugin { name: name.into(), description: description.into(), category: "tools".into(), url: String::new(), platforms: vec![], entry }
+        Plugin { name: name.into(), description: description.into(), category: "tools".into(), url: String::new(), platforms: vec![], default: false, entry }
+    }
+
+    #[test]
+    fn an_installed_catalog_default_leaves_the_market_but_keeps_its_installed_controls() {
+        let mut weather = row("weather", 'a', "Weather");
+        weather.default = true;
+        let other = row("other", 'b', "Other");
+        assert!(market_row_shown(&weather, false, false), "an uninstalled default stays discoverable");
+        assert!(!market_row_shown(&weather, true, false), "an installed default leaves the market");
+        assert!(market_row_shown(&weather, true, true), "the installed view keeps it");
+        assert!(market_row_shown(&other, true, false), "an installed ordinary plugin keeps its market card");
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.capabilities.limit = PAGE;
+            app.capabilities.plugin_catalog = vec![weather.clone(), other];
+            app.capabilities.plugins_installed = vec![mercury_engine::plugins::Installed {
+                name: "weather".into(), title: "Weather".into(), sha: 'a'.to_string().repeat(40), enabled: true, ..Default::default()
+            }];
+            let market = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(market.iter().any(|line| line == "other title"), "{market:?}");
+            assert!(market.iter().all(|line| line != "weather title" && line != "Remove"), "{market:?}");
+
+            let _ = update(&mut app, Action::PluginsInstalledOnly(true));
+            let installed = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(installed.iter().any(|line| line == "weather title"), "{installed:?}");
+            assert!(installed.iter().any(|line| line == "Remove"), "{installed:?}");
+
+            app.capabilities.plugins_installed.clear();
+            let _ = update(&mut app, Action::PluginsInstalledOnly(false));
+            let again = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(again.iter().any(|line| line == "weather title"), "{again:?}");
+            assert!(again.iter().any(|line| line == "Install"), "{again:?}");
+        });
     }
 
     #[test]
