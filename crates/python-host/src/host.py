@@ -13,7 +13,7 @@ import threading
 import types
 from contextlib import nullcontext, suppress
 from enum import Enum
-from mercury_registration_compat import ProviderReplay, RegistrationBoundary, unsupported_registrar_note
+from mercury_registration_compat import ProviderReplay, RegistrationBoundary
 
 # The protocol owns stdout; anything a plugin prints goes to stderr.
 sys.stdout = sys.stderr
@@ -189,7 +189,7 @@ class DuplicateContribution(ValueError):
         self.kind = kind
 
 
-def failure_note(exc, provided):
+def failure_note(exc, provided, registrar_note=""):
     """Expose host-generated diagnostics without relaying plugin exception text."""
     kind = type(exc)
     if kind is ImportError or kind is ModuleNotFoundError:
@@ -198,7 +198,7 @@ def failure_note(exc, provided):
         return f"Duplicate {exc.kind.value} contribution"
     for builtin in (RuntimeError, ValueError, TypeError, NameError, AttributeError, OSError):
         if kind is builtin:
-            return f"Plugin activation failed: {builtin.__name__}{unsupported_registrar_note(exc)}"
+            return f"Plugin activation failed: {builtin.__name__}{registrar_note}"
     return "Plugin activation failed"
 
 
@@ -335,12 +335,13 @@ class PluginHost(RegistrationBoundary):
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._module = f"hermes_plugins.{module_name}"
-        try:
-            self._register = load(plugin_dir, module_name).register
-            call(self._register, (self,), {})
-        except BaseException as exc:
-            provided = self._compat.provided() if self._compat is not None else []
-            raise RuntimeError(failure_note(exc, provided)) from exc
+        with self._refusal_diagnostics():
+            try:
+                self._register = load(plugin_dir, module_name).register
+                call(self._register, (self,), {})
+            except BaseException as exc:
+                provided = self._compat.provided() if self._compat is not None else []
+                raise RuntimeError(failure_note(exc, provided, self._registrar_note(exc))) from exc
 
     def fail(self, message):
         """Keep serving so the client receives this instead of a bare host exit."""

@@ -1342,3 +1342,180 @@ def register(ctx):
     assert_eq!(host.command("late")["result"], "fenced");
     host.expect_exit();
 }
+
+const RETENTION_PROBE: &str = r#"
+import gc, weakref
+kinds = ['activation', 'closed', 'unavailable', 'initialize', 'shutdown', 'refused', 'open']
+tracked = {}
+class Data:
+    def __init__(self):
+        self.payload = bytearray(4096)
+class Memory:
+    name = 'Retention'
+    def __init__(self, kind):
+        self.kind = kind
+        self.data = Data()
+    def is_available(self):
+        return self.kind != 'unavailable'
+    def initialize(self, session_id, **kwargs):
+        if self.kind == 'initialize':
+            raise RuntimeError('initialize fixture')
+    def shutdown(self):
+        if self.kind == 'shutdown':
+            raise RuntimeError('shutdown fixture')
+def track(key, value):
+    tracked.setdefault(key, []).append(weakref.ref(value))
+def alive(args):
+    gc.collect()
+    return {key: sum(ref() is not None for ref in refs) for key, refs in tracked.items()}
+def lookup(ctx):
+    frame = Data()
+    track('runtime/frame', frame)
+    return hasattr(ctx, 'register_skill')
+def register(ctx):
+    kind = kinds.pop(0)
+    provider = Memory(kind)
+    frame = Data()
+    track(kind + '/provider', provider)
+    track(kind + '/frame', frame)
+    assert not hasattr(ctx, 'register_skill')
+    assert getattr(ctx, 'register_cli_command', None) is None
+    if kind == 'refused':
+        ctx.register_skill('uncaught')
+    ctx.register_memory_provider(provider)
+    if kind == 'activation':
+        ctx.register_tool('alive', 'fixture', {'name': 'alive'}, alive)
+        ctx.register_tool('lookup', 'fixture', {'name': 'lookup'}, lambda args: lookup(ctx))
+"#;
+
+fn record_retention(
+    host: &mut Host,
+    observed: &mut serde_json::Map<String, Value>,
+    step: &str,
+    kind: &str,
+    parts: &[&str],
+) {
+    let reply = host.request("tools/call", json!({"name": "alive"}));
+    let counts: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for part in parts {
+        let count = counts[format!("{kind}/{part}").as_str()].clone();
+        observed.insert(format!("{step}/{part}"), count);
+    }
+}
+
+#[test]
+fn a_guarded_registrar_lookup_keeps_no_plugin_frame_or_session_alive() {
+    let (_dir, mut host) = launch_plugin(RETENTION_PROBE, false);
+    let both = ["provider", "frame"];
+    let mut observed = serde_json::Map::new();
+    record_retention(&mut host, &mut observed, "activation", "activation", &both);
+    for (kind, outcome) in [
+        ("closed", "closed"),
+        ("unavailable", "unavailable"),
+        ("initialize", "error"),
+        ("shutdown", "close-error"),
+        ("refused", "error"),
+        ("open", "kept-open"),
+    ] {
+        let opened = host.request("hermes/memory.open", json!({"session_id": kind}));
+        match outcome {
+            "unavailable" => assert_eq!(opened["result"]["available"], false, "{opened}"),
+            "error" => assert!(opened["error"].is_object(), "{opened}"),
+            _ => assert_eq!(opened["result"]["available"], true, "{opened}"),
+        }
+        if outcome == "kept-open" {
+            record_retention(&mut host, &mut observed, "open-while-open", kind, &both);
+        }
+        if matches!(outcome, "closed" | "close-error" | "kept-open") {
+            let closed = host.request("hermes/memory.close", json!({"session_id": kind}));
+            assert_eq!(
+                closed["error"].is_object(),
+                outcome == "close-error",
+                "{closed}"
+            );
+        }
+        record_retention(&mut host, &mut observed, kind, kind, &both);
+    }
+    let looked = host.request("tools/call", json!({"name": "lookup"}));
+    assert_eq!(looked["result"]["content"][0]["text"], "false", "{looked}");
+    record_retention(&mut host, &mut observed, "runtime", "runtime", &["frame"]);
+    let expected = json!({
+        "activation/provider": 1, "activation/frame": 0,
+        "closed/provider": 0, "closed/frame": 0,
+        "unavailable/provider": 0, "unavailable/frame": 0,
+        "initialize/provider": 0, "initialize/frame": 0,
+        "shutdown/provider": 0, "shutdown/frame": 0,
+        "refused/provider": 0, "refused/frame": 0,
+        "open-while-open/provider": 1, "open-while-open/frame": 0,
+        "open/provider": 0, "open/frame": 0,
+        "runtime/frame": 0,
+    });
+    assert_eq!(Value::Object(observed), expected);
+    host.expect_exit();
+}
+
+const RELEASE_WATCHER: &str = r#"
+import gc, threading, time, weakref
+from pathlib import Path
+class Data:
+    pass
+def watch(ref, trace):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        gc.collect()
+        if ref() is None:
+            trace.write_text('released', encoding='utf-8')
+            return
+        time.sleep(0.02)
+    trace.write_text('retained', encoding='utf-8')
+def register(ctx):
+    frame = Data()
+    trace = Path(ctx.get_config('trace'))
+    threading.Thread(target=watch, args=(weakref.ref(frame), trace), daemon=True).start()
+"#;
+
+fn watched(trace: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(trace).unwrap_or_default();
+        if text == "released" || text == "retained" {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "The watcher wrote no result");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_failed_activation_releases_the_frames_its_refusal_saw() {
+    let refused = "    ctx.register_skill('uncaught')\n";
+    let plugin_error = r#"    try:
+        raise ValueError('INJECTED-CONTEXT')
+    except ValueError:
+        hasattr(ctx, 'register_skill')
+        raise RuntimeError('INJECTED')
+"#;
+    let mut observed = serde_json::Map::new();
+    for (case, body, note) in [
+        (
+            "refused",
+            refused,
+            "AttributeError (unsupported registrar register_skill)",
+        ),
+        ("plugin-error", plugin_error, "RuntimeError"),
+    ] {
+        let (dir, mut host) = launch_plugin(&format!("{RELEASE_WATCHER}{body}"), false);
+        let reply = host.request("initialize", json!({}));
+        let message = reply["error"]["message"].as_str().unwrap();
+        let expected = format!("Plugin activation failed: {note}");
+        assert!(message.ends_with(&expected), "{case}: {message}");
+        assert!(!message.contains("INJECTED"), "{case}: {message}");
+        observed.insert(case.to_string(), json!(watched(&dir.path().join("trace"))));
+        host.expect_exit();
+    }
+    assert_eq!(
+        Value::Object(observed),
+        json!({"refused": "released", "plugin-error": "released"})
+    );
+}
