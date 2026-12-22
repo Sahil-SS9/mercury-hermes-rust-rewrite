@@ -22,6 +22,7 @@ use std::{
 
 /// Used when neither the provider nor the model's name says otherwise.
 const DEFAULT_WINDOW: usize = 128_000;
+pub(crate) mod image_shrink;
 pub(crate) mod prepared;
 /// Leave room for the reply and for the estimate being approximate.
 const FILL: f64 = 0.75;

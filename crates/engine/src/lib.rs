@@ -225,6 +225,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
     bot_chat: Option<String>,
     dm_chain: bot_relay::DmChain,
+    image_shrinks: context::image_shrink::ImageShrinks,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -372,7 +373,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -386,7 +387,7 @@ impl Session {
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
             settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
-            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
+            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -1058,11 +1059,13 @@ impl Session {
                 context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
             }
             let mut retried = false;
+            let mut shrink_attempts = 0u8;
             let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
+                self.image_shrinks.apply(&mut messages, &provider);
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
                 let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
@@ -1229,6 +1232,26 @@ impl Session {
                         }
                         _ => {}
                     }
+                }
+                if !streamed && let Err(error) = &reply && provider::is_byte_cap(error) == Some(true) {
+                    match context::image_shrink::body_cap_step(&mut self.image_shrinks, &mut messages, &provider, error, &mut shrink_attempts) {
+                        context::image_shrink::BodyCapStep::Retry => { hosted_effects::check()?; continue; }
+                        context::image_shrink::BodyCapStep::Fail(reason) => return Err(anyhow::anyhow!(reason)),
+                        context::image_shrink::BodyCapStep::Compact => {}
+                    }
+                    if !retried {
+                        retried = true;
+                        // The body is larger in bytes than the provider takes. Fit this request and send it again.
+                        hosted_effects::check()?;
+                        let budget = context::overflow_budget(&provider, request_size, error);
+                        let before = context::image_shrink::wire_bytes(&mut messages, &self.image_shrinks, &provider);
+                        self.fit_model_messages(
+                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
+                        ).await?;
+                        let after = context::image_shrink::wire_bytes(&mut messages, &self.image_shrinks, &provider);
+                        if context::image_shrink::compaction_reduced(before, after, error) { continue; }
+                    }
+                    return Err(anyhow::anyhow!(context::image_shrink::REQUEST_TOO_LARGE));
                 }
                 if !streamed && !retried {
                     if let Err(error) = &reply && context::is_overflow(error) {
