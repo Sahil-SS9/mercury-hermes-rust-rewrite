@@ -1,4 +1,3 @@
-use super::render::measure;
 use super::*;
 use crate::messaging::{
     AccessPolicy, Adapter, AdapterConfig, AdapterFactory, AdapterFuture, Capabilities,
@@ -192,6 +191,8 @@ struct AdapterFixture {
     client: DiscordClient,
     ready: async_channel::Sender<Ingress>,
     options: PlanOptions,
+    /// Replaces the first part's operation key.
+    operation_key: Option<String>,
 }
 
 impl AdapterFactory for AdapterFixture {
@@ -241,7 +242,11 @@ impl Adapter for AdapterFixture {
     }
 
     fn prepare(&self, intent: &DeliveryIntent) -> Result<Vec<DeliveryPart>, PreparationFailure> {
-        prepare_with(intent, self.options)
+        let mut plan = prepare_with(intent, self.options)?;
+        if self.operation_key.is_some() {
+            plan[0].effect.operation_key = self.operation_key.clone();
+        }
+        Ok(plan)
     }
 
     fn send(
@@ -344,7 +349,7 @@ impl Wire {
                 .await
                 .unwrap();
         }
-        if markdown {
+        if markdown || method == Method::PATCH {
             let response = state.upload_response.lock().await.take();
             if let Some(response) = response {
                 if let Some(pause) = response.pause {
@@ -481,6 +486,7 @@ impl RestFixture {
                 client,
                 ready: ready_tx,
                 options,
+                operation_key: None,
             },
             ready,
             sent,
@@ -1567,6 +1573,10 @@ async fn post_long_reply(fixture: &RestFixture, response: UploadResponse) -> Lon
 
 /// Publishes a progress message, then edits it into a long reply.
 async fn edit_long_reply(fixture: &RestFixture, response: UploadResponse) -> LongReply {
+    edit_reply(fixture, "Complete reply with useful text. ".repeat(160), response).await
+}
+
+async fn edit_reply(fixture: &RestFixture, text: String, response: UploadResponse) -> LongReply {
     let root = TempDir::new().unwrap();
     let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
     let room = direct("301");
@@ -1575,7 +1585,6 @@ async fn edit_long_reply(fixture: &RestFixture, response: UploadResponse) -> Lon
         .await
         .unwrap();
     let route = ingress.storage().route(&verified).unwrap().unwrap();
-    let text = "Complete reply with useful text. ".repeat(160);
     let reply = intent(room, &text);
     let progress = DeliveryIntent {
         id: crate::messaging::storage::key("progress", &reply.id).unwrap(),
@@ -1593,7 +1602,9 @@ async fn edit_long_reply(fixture: &RestFixture, response: UploadResponse) -> Lon
     let edit = fixture.sent().await;
     assert_eq!(edit.method, Method::PATCH);
     assert_eq!(edit.path, "/channels/301/messages/902");
-    let primary = multipart_json(&edit.bytes).unwrap();
+    let primary = multipart_json(&edit.bytes)
+        .or_else(|| serde_json::from_slice(&edit.bytes).ok())
+        .unwrap();
     LongReply { _root: root, gateway, ingress, id: reply.id, text, primary }
 }
 
@@ -1778,7 +1789,7 @@ async fn upload_posted_after_a_refused_edit_keeps_its_own_key() {
     assert_eq!(upload.method, Method::POST);
     let body = multipart_json(&upload.bytes).unwrap();
     let key = body["nonce"].as_str().unwrap();
-    assert!(is_nonce(key));
+    assert!(is_markdown_nonce(key));
     assert_ne!(key, nonce(&sent.id, 0, false));
     assert!(body["message_reference"].is_null());
     part_is(&sent.gateway, &sent.id, 0, "sent").await;
@@ -1796,10 +1807,106 @@ fn generated_upload_keys_are_distinct_and_keep_the_reply_setting() {
     ] {
         let plan = prepare_with(&input, PlanOptions { reply_mode, ..markdown_options() }).unwrap();
         let key = |part: usize| plan[part].effect.operation_key.as_deref().unwrap();
-        assert!(is_nonce(key(0)));
+        assert!(is_markdown_nonce(key(0)));
         assert_eq!(references_message(key(0)), replies);
         assert_ne!(key(0), nonce(&input.id, 0, replies));
         // The text alternative keeps the ordinary message key.
         assert_eq!(key(1), nonce(&input.id, 1, replies));
+    }
+}
+
+#[tokio::test]
+async fn short_text_posted_after_a_refused_edit_keeps_the_ordinary_key() {
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let sent = edit_reply(
+        &fixture,
+        "Final text".into(),
+        respond(StatusCode::NOT_FOUND, json!({"code": UNKNOWN_MESSAGE})),
+    )
+    .await;
+    assert_eq!(sent.primary["content"], "Final text");
+    let post = fixture.sent().await;
+    assert_eq!(post.method, Method::POST);
+    assert_eq!(post.path, "/channels/301/messages");
+    let body: Value = serde_json::from_slice(&post.bytes).unwrap();
+    assert_eq!(body["content"], "Final text");
+    assert_eq!(body["nonce"], nonce(&sent.id, 0, false));
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn edited_replies_are_confirmed_unless_the_generated_file_is_missing() {
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let mut attached = caption_reply("902", "301");
+    attached["attachments"] = json!([{"id": "950", "filename": "reply.md", "size": 5_280}]);
+    let sent = edit_long_reply(&fixture, respond(StatusCode::OK, attached)).await;
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    part_is(&sent.gateway, &sent.id, 1, "skipped").await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+
+    // An ordinary text edit has no file, so an empty list is expected.
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let response = respond(StatusCode::OK, caption_reply("902", "301"));
+    let sent = edit_reply(&fixture, "Final text".into(), response).await;
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_generated_operation_key_can_be_published() {
+    for (key, state) in [
+        (markdown_nonce("planned", 0, false), "sent"),
+        ("not-a-nonce".into(), "rejected"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let mut fixture = RestFixture::start(PlanOptions::default(), false).await;
+        fixture.adapter.operation_key = Some(key.clone());
+        let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
+        let route = ingress
+            .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
+            .await
+            .unwrap();
+        let id = gateway
+            .send_messaging_notification(&route, "planned-key", "short reply".into())
+            .unwrap();
+        part_is(&gateway, &id, 0, state).await;
+        if state == "sent" {
+            let body: Value = serde_json::from_slice(&fixture.sent().await.bytes).unwrap();
+            assert_eq!(body["nonce"], key);
+        }
+        expect_quiet(&fixture).await;
+        gateway.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn markdown_keys_are_recognized_only_in_their_exact_form() {
+    for reply in [false, true] {
+        let key = markdown_nonce("intent", 0, reply);
+        assert!(is_markdown_nonce(&key));
+        assert!(!is_nonce(&key));
+        assert_eq!(references_message(&key), reply);
+        let ordinary = nonce("intent", 0, reply);
+        assert!(!is_markdown_nonce(&ordinary));
+        let (prefix, hash) = key.split_at(3);
+        assert!(!is_markdown_nonce(&format!("m0v{hash}")));
+        assert!(!is_markdown_nonce(&format!("{prefix}{}", &hash[1..])));
+        assert!(!is_markdown_nonce(&format!("{prefix}*{}", &hash[1..])));
+        assert!(!is_markdown_nonce(&format!("{prefix}{ordinary}")));
+    }
+}
+
+#[test]
+fn only_text_over_the_message_limit_gets_a_markdown_key() {
+    for (units, expected) in [
+        (CONTENT_LIMIT, nonce("intent", 0, true)),
+        (CONTENT_LIMIT + 1, markdown_nonce("intent", 0, true)),
+    ] {
+        let input = intent(direct("301"), "x".repeat(units));
+        let plan = prepare_with(&input, markdown_options()).unwrap();
+        assert_eq!(plan[0].effect.operation_key.as_ref(), Some(&expected));
     }
 }

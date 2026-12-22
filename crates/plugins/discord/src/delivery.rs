@@ -20,8 +20,8 @@ use crate::messaging::{
     RetryScope, Room, RoomKind, SendAttempt,
 };
 use render::{
-    CONTENT_LIMIT, exports_markdown, is_markdown_nonce, is_nonce, is_voice_nonce, limit,
-    markdown_nonce, nonce, prompt_payload, references_message, snowflake,
+    CONTENT_LIMIT, is_markdown_nonce, is_nonce, is_voice_nonce, limit, markdown_nonce, measure,
+    nonce, prompt_payload, references_message, snowflake,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, multipart};
 use serde_json::{Value, json};
@@ -97,7 +97,10 @@ pub(crate) async fn observe_create(
     room: &Room,
     dispatch: &Value,
 ) -> Result<(), GatewayError> {
-    let Some(key) = dispatch["nonce"].as_str().filter(|value| is_nonce(value)) else {
+    let Some(key) = dispatch["nonce"]
+        .as_str()
+        .filter(|value| is_nonce(value) || is_markdown_nonce(value))
+    else {
         return Ok(());
     };
     let channel = room.thread.as_deref().unwrap_or(&room.chat);
@@ -238,7 +241,7 @@ async fn publish(
     channel: &str,
 ) -> SendResult<DeliveryResult> {
     let markdown = matches!(&attempt.payload.body, DeliveryBody::Reply(message)
-        if exports_markdown(message));
+        if measure(&message.text) > CONTENT_LIMIT);
     let (mut payload, uploads) = render_message(attempt, ingress).await?;
     if let Some(target) = attempt
         .payload
@@ -257,6 +260,7 @@ async fn publish(
     }
     let key = match attempt.payload.effect.operation_key.as_ref() {
         Some(value) if is_nonce(value) => value.clone(),
+        Some(value) if is_markdown_nonce(value) => value.clone(),
         Some(_) => return Err(DeliveryResult::Rejected),
         // Only the exact edit fallback loses its original edit operation.
         None if markdown => markdown_nonce(&attempt.delivery_id, attempt.part, false),
@@ -657,7 +661,7 @@ async fn render_message(
     let mut upload_size = 0;
     match &attempt.payload.body {
         DeliveryBody::Reply(message) => {
-            let export = exports_markdown(message);
+            let export = measure(&message.text) > CONTENT_LIMIT;
             if !ingress.capabilities().attachments {
                 if export {
                     return Err(DeliveryResult::AttachmentNotPublished);
