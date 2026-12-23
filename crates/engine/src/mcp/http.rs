@@ -488,6 +488,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejection_preview_includes_the_exact_byte_limit_even_across_chunks() {
+        let status = "MCP tools/call returned HTTP 429 Too Many Requests";
+        let prefix = "Server busy. ";
+        let body = format!("{prefix}{}", "x".repeat(8192 - prefix.len()));
+        let preview = format!("{status}: {}", &body[..300]);
+        for (text, expected) in [(body.clone(), preview.as_str()), (body + "x", status)] {
+            assert_eq!(rejected_text(text.clone()).await, expected);
+
+            let (first, last) = text.split_at(prefix.len());
+            let chunks = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(first.to_owned()),
+                Ok(last.to_owned()),
+            ]);
+            let response = axum::http::Response::builder()
+                .status(429)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap();
+            assert_eq!(rejection(response).await, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_rejections_never_expose_a_partial_credential() {
         let padded = format!("{}ghp_{}", " ".repeat(REJECTION_BODY_BYTES - 20), "z".repeat(30));
         let status = "MCP tools/call returned HTTP 429 Too Many Requests";
