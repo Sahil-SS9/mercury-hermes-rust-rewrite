@@ -286,7 +286,7 @@ impl Mercury {
         if withdrawn && let (Some(library), Some(key)) = (&self.library, route.view_key()) {
             let path = remote::cache(&library.root().join("gateway-views"), &key);
             self.draft_outbox.retire_under(&path);
-            if let Err(error) = std::fs::remove_dir_all(&path) && error.kind() != std::io::ErrorKind::NotFound {
+            if let Err(error) = remote::remove_cache(&path) {
                 self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
             }
         }
@@ -772,7 +772,7 @@ impl Mercury {
         self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
         self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
         if let Some(directory)=&directory { self.draft_outbox.retire_under(directory); }
-        if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
+        if let Some(directory)=directory && let Err(error)=remote::remove_cache(&directory) {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
         self.list_gateway_chats();
     }
     pub fn create_gateway_chat(&mut self) {
@@ -1218,12 +1218,11 @@ impl Mercury {
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
                 }
+                let mut cache_error = None;
                 if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
                     let path = remote::cache(&library.root().join("gateway-views"), &key);
                     self.draft_outbox.retire_under(&path);
-                    if let Err(error) = std::fs::remove_dir_all(&path) && error.kind() != std::io::ErrorKind::NotFound {
-                        self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
-                    }
+                    if let Err(error) = remote::remove_cache(&path) { cache_error = Some(error); }
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
@@ -1247,6 +1246,10 @@ impl Mercury {
                         self.note(tr("Gateway permissions changed. Select an available chat."));
                     }
                     self.list_gateway_chats();
+                }
+                if let Some(error) = cache_error {
+                    let notice = self.banner.as_ref().map(|banner| banner.text.clone()).unwrap_or_default();
+                    self.error(crate::tr_format!("{notice} Could not remove the gateway cache: {error}", "{notice} 无法清除网关缓存：{error}", "{notice} 無法清除閘道快取：{error}"));
                 }
             }
             Update::HeldProviderPushed(result) => match result {
@@ -1692,20 +1695,12 @@ impl Mercury {
             self.error(e);
             return Task::none();
         }
-        let capture = self.chat.pending.as_ref()
-            .is_some_and(|pending| pending.id == id && pending.origin == Origin::QuickEntry);
+        let capture = self.chat.pending.as_ref().is_some_and(|pending| pending.id == id && pending.origin == Origin::QuickEntry);
         if capture { self.quick_entry.delivered(); }
         let Some(pending) = self.chat.pending.take() else { return Task::none(); };
         if pending.id != id { return Task::none(); }
-        let same_files = pending.params
-            .get("attachments")
-            .cloned()
-            .unwrap_or_else(|| json!([]))
-            == json!(self.draft_files.files);
-        if pending.origin == Origin::Composer
-            && pending.params["text"].as_str() == Some(self.composer.text().trim())
-            && same_files
-        {
+        let same_files = pending.params.get("attachments").cloned().unwrap_or_else(|| json!([])) == json!(self.draft_files.files);
+        if pending.origin == Origin::Composer && pending.params["text"].as_str() == Some(self.composer.text().trim()) && same_files {
             self.composer = text_editor::Content::new();
             self.clear_draft_files();
             self.advance_draft_epoch();

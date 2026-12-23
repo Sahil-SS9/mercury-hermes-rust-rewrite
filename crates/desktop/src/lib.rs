@@ -2367,7 +2367,7 @@ impl Mercury {
                 else if disconnecting { teams::clear(self); }
                 for path in purge {
                     self.draft_outbox.retire_under(&path);
-                    if let Err(error) = std::fs::remove_dir_all(&path) && error.kind() != std::io::ErrorKind::NotFound { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
+                    if let Err(error) = remote::remove_cache(&path) { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
                 }
                 return connection;
             }

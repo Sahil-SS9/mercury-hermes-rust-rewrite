@@ -1400,3 +1400,163 @@ fn revoking_or_removing_a_cache_retires_only_its_pending_drafts() {
             "another chat keeps its pending draft");
     });
 }
+
+#[test]
+fn a_background_gateway_purge_is_silent_when_absent_and_reports_a_failed_removal() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let route = remote::Route::Remote {
+            origin: "https://background.example".into(), stock_base: None, profile: None,
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        };
+        let key = route.view_key().unwrap();
+        let cache = remote::cache(&root.join("gateway-views"), &key);
+        let pool = |app: &mut Mercury| {
+            app.gateway_pool.insert(route.clone(),
+                remote::Connection::new(root.clone(), route.clone(), app.config.clone()));
+        };
+        pool(&mut app);
+        app.banner = None;
+        let _ = app.gateway_policy(route.clone(), true);
+        assert!(app.banner.is_none(), "a missing background cache is already gone, not a purge failure");
+
+        pool(&mut app);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"not a directory").unwrap();
+        app.banner = None;
+        let _ = app.gateway_policy(route.clone(), true);
+        let banner = app.banner.as_ref().expect("a failed background purge is reported");
+        assert!(banner.error);
+        assert!(banner.text.contains("Could not remove the revoked gateway cache"), "{}", banner.text);
+    });
+}
+
+#[test]
+fn a_withdrawn_or_signed_out_purge_failure_stays_in_the_final_notice() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let route = remote::Route::Remote {
+            origin: "https://withdrawn.example".into(), stock_base: None, profile: None,
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        };
+        let key = route.view_key().unwrap();
+        let cache = remote::cache(&root.join("gateway-views"), &key);
+        let reopen = |app: &mut Mercury| {
+            app.chat.connection = Some(remote::Connection::new(root.clone(), route.clone(), app.config.clone()));
+        };
+
+        reopen(&mut app);
+        app.banner = None;
+        let _ = app.gateway_update(remote::Update::AccessWithdrawn);
+        assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()),
+            Some("Gateway membership was withdrawn."), "a missing cache adds no error");
+
+        reopen(&mut app);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"not a directory").unwrap();
+        app.banner = None;
+        let _ = app.gateway_update(remote::Update::AccessWithdrawn);
+        let banner = app.banner.as_ref().expect("the withdrawal notice is visible");
+        assert!(banner.text.contains("Gateway membership was withdrawn."), "{}", banner.text);
+        assert!(banner.text.contains("Could not remove the gateway cache"), "{}", banner.text);
+
+        std::fs::remove_file(&cache).unwrap();
+        reopen(&mut app);
+        app.banner = None;
+        let _ = app.gateway_update(remote::Update::SignedOut);
+        assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()),
+            Some("Signed out of this gateway."), "a missing cache adds no error");
+
+        reopen(&mut app);
+        std::fs::write(&cache, b"not a directory").unwrap();
+        app.banner = None;
+        let _ = app.gateway_update(remote::Update::SignedOut);
+        let banner = app.banner.as_ref().expect("the sign-out notice is visible");
+        assert!(banner.text.contains("Signed out of this gateway."), "{}", banner.text);
+        assert!(banner.text.contains("Could not remove the gateway cache"), "{}", banner.text);
+    });
+}
+
+#[test]
+fn an_explicit_sign_out_purge_is_silent_when_absent_and_reports_a_failed_removal() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let origin = "https://explicit-sign-out.example";
+        let route = remote::Route::Remote {
+            origin: origin.into(), stock_base: None, profile: None,
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        };
+        let key = route.view_key().unwrap();
+        let cache = remote::cache(&root.join("gateway-views"), &key);
+        let pool = |app: &mut Mercury| {
+            app.gateway_pool.insert(route.clone(),
+                remote::Connection::new(root.clone(), route.clone(), app.config.clone()));
+        };
+        pool(&mut app);
+        app.banner = None;
+        let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+            root.clone(), origin.into(), Ok(()),
+        )));
+        assert!(app.banner.is_none(), "a missing cache does not fail sign-out: {:?}",
+            app.banner.as_ref().map(|banner| &banner.text));
+
+        pool(&mut app);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"not a directory").unwrap();
+        app.banner = None;
+        let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+            root.clone(), origin.into(), Ok(()),
+        )));
+        let banner = app.banner.as_ref().expect("the failed explicit sign-out purge is reported");
+        assert!(banner.error);
+        assert!(banner.text.contains("Could not remove the signed-out gateway cache"), "{}", banner.text);
+    });
+}
+
+#[test]
+fn an_ignored_escape_stops_a_stalled_send_and_an_ordinary_key_leaves_it_alone() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let mut gateway = stalled_gateway().await;
+            let mut app = stalled_app(&gateway).await;
+            let chat = remote_chat(&app, "chat-a");
+            open_remote_ready(&mut app, &chat);
+            app.onboarding.open = false;
+            app.screen = Screen::Chat;
+            app.composer = text_editor::Content::with_text("alpha");
+            app.save_draft().unwrap();
+            let task = app.update(Message::Send);
+            let (driver, _outputs) = spawn_task(task);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the gateway received the prompt");
+            let cancel = app.chat.submitting_cancel.clone().expect("the pending send has a cancel token");
+            let press = |key: keyboard::Key| keyboard::Event::KeyPressed {
+                key: key.clone(), modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            };
+
+            let _ = app.dispatch_keyboard(
+                press(keyboard::Key::Character("x".into())),
+                iced::event::Status::Ignored,
+            );
+            assert!(app.chat.submitting, "an ordinary key leaves the stalled send waiting");
+            assert!(!cancel.is_cancelled(), "an ordinary key does not cancel it");
+
+            let _ = app.dispatch_keyboard(
+                press(keyboard::Key::Named(keyboard::key::Named::Escape)),
+                iced::event::Status::Ignored,
+            );
+            assert!(!app.chat.submitting, "an ignored Escape stops the stalled send");
+            assert!(cancel.is_cancelled(), "Escape cancels the local wait");
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()),
+                Some("Stopped waiting for the reply. The request may still have been sent."));
+            driver.abort();
+            gateway.server.abort();
+        });
+    });
+}

@@ -624,3 +624,106 @@ fn a_clipboard_read_from_an_ended_draft_lands_nowhere() {
         assert_eq!(app.composer.text(), "pasted once", "a paste into the live draft still inserts once");
     });
 }
+
+#[test]
+fn a_changed_attachment_keeps_the_composer_draft_until_acknowledgement() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = draft_chat(&mut app, false);
+        let _ = app.update(Message::Send);
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
+        let extra = mercury_engine::Attachment::capture_bytes(
+            &summary.directory,
+            "extra.txt".into(),
+            b"extra attachment",
+        )
+        .unwrap();
+        let mut files = app.draft_files.files.clone();
+        files.push(extra);
+        app.draft_files.replace(&summary.directory, files).unwrap();
+        let expected = app.draft_files.files.clone();
+        assert_eq!(expected.len(), 2);
+
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text().trim(), DRAFT, "changing only attachments keeps the typed draft");
+        assert_eq!(app.draft_files.files, expected, "the edited attachment list stays in the draft");
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap().trim(), DRAFT);
+    });
+}
+
+#[test]
+fn edited_text_keeps_the_composer_draft_until_acknowledgement() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = draft_chat(&mut app, false);
+        let _ = app.update(Message::Send);
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
+        app.composer = text_editor::Content::with_text("edited while waiting");
+        app.save_draft().unwrap();
+
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text(), "edited while waiting", "editing only text keeps the edited draft");
+        assert_eq!(app.draft_files.files.len(), 1, "the attachment stays with the edited draft");
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(), "edited while waiting");
+    });
+}
+
+#[test]
+fn an_unchanged_composer_clears_on_acknowledgement() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = draft_chat(&mut app, false);
+        let _ = app.update(Message::Send);
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert!(app.composer.text().is_empty());
+        assert!(app.draft_files.files.is_empty());
+        assert!(!summary.directory.join("draft.txt").exists());
+    });
+}
+
+#[test]
+fn a_composer_acknowledgement_keeps_a_quick_entry_retry() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _summary = draft_chat(&mut app, false);
+        submit(&mut app, "retry me", quick_entry::Target::Current);
+        let quick_id = app.chat.pending.as_ref().expect("the capture is journaled").id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(
+            app.chat.submission_generation,
+            quick_id.clone(),
+            Err("fixture failure".into()),
+        ));
+
+        let _ = app.update(Message::Send);
+        let composer_id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
+        assert_ne!(composer_id, quick_id);
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, composer_id, Ok(json!({}))));
+
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        let retried = app.chat.pending.as_ref().expect("the rejected capture is still offered for retry");
+        assert_eq!(retried.origin, Origin::QuickEntry);
+        assert_eq!(retried.params["text"], json!("retry me"));
+        assert_eq!(retried.id, quick_id, "the retry keeps its original submission id");
+    });
+}
+
+#[test]
+fn a_quick_entry_acknowledgement_keeps_matching_composer_text() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = draft_chat(&mut app, false);
+        app.draft_files.replace(&summary.directory, vec![]).unwrap();
+        app.composer = text_editor::Content::with_text("matching words");
+        app.save_draft().unwrap();
+        submit(&mut app, "matching words", quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().expect("the capture is journaled").id.clone();
+        assert_eq!(app.chat.pending.as_ref().unwrap().origin, Origin::QuickEntry);
+
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text(), "matching words", "a Quick Entry acknowledgement never clears the main composer");
+        assert!(app.draft_files.files.is_empty());
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(), "matching words");
+    });
+}
