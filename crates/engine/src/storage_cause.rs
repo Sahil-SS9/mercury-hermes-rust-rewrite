@@ -141,7 +141,8 @@ mod tests {
     }
 
     fn io(kind: std::io::ErrorKind) -> anyhow::Error {
-        anyhow::Error::new(std::io::Error::from(kind)).context("Could not save the conversation")
+        anyhow::Error::new(std::io::Error::new(kind, "opaque failure"))
+            .context("Could not save the conversation")
     }
 
     fn text(message: &str) -> Cause {
@@ -188,10 +189,9 @@ mod tests {
                 Some(&self.0)
             }
         }
-        let failed = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-            Some("opaque failure".into()),
-        );
+        let mut failure = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+        failure.extended_code = 0;
+        let failed = rusqlite::Error::SqliteFailure(failure, Some("opaque failure".into()));
         assert_eq!(
             cause(&anyhow::Error::new(Opaque(failed)).context("Could not save the conversation")),
             Cause::DiskFull
@@ -211,7 +211,9 @@ mod tests {
             (SQLITE_NOTADB, Cause::Corrupt),
             (SQLITE_IOERR, Cause::Unavailable),
         ] {
-            let failed = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some("fixture".into()));
+            let mut failure = rusqlite::ffi::Error::new(code);
+            failure.extended_code = 0;
+            let failed = rusqlite::Error::SqliteFailure(failure, Some("opaque failure".into()));
             assert_eq!(cause(&anyhow::Error::new(failed).context("profile unavailable")), expected);
         }
     }
