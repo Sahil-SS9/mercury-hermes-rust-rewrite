@@ -1103,11 +1103,6 @@ impl Mercury {
     fn palette_context(&self) -> commands::Context {
         commands::Context { can_attach: self.can_attach_file(), running: self.running, composer_has_text: !self.composer.text().trim().is_empty(), queued: self.chat.pending_queue.iter().any(|entry| entry.status == "parked"), terminal_visible: self.right_pane == Some(RightPane::Terminal) }
     }
-    fn refresh_palette_context(&mut self) {
-        let context = self.palette_context();
-        self.commands.set_context(context);
-        self.commands.set_bindings(self.shortcuts.palette_bindings());
-    }
     fn palette_command(&mut self, command: commands::Command) -> Task<Message> {
         use commands::Command;
         match command {
@@ -1131,6 +1126,7 @@ impl Mercury {
             Command::Terminal => self.update(Message::Navigate(Screen::Terminal)),
             Command::NewTerminal => { self.screen = Screen::Chat; self.right_pane = Some(RightPane::Terminal); self.sync_terminal_context(); self.terminal.update(terminal::Action::New).map(Message::Terminal) }
             Command::Stop => self.update(Message::Stop),
+            Command::Decide(allow) => self.answer_palette_review(allow),
             Command::QueueCurrent => self.update(Message::Submit(chat_view::Delivery::Queue)),
             Command::ResumeQueue => self.update(Message::QueueResume),
             Command::Shortcuts => self.update(Message::SettingsView(settings::View::Shortcuts)),
@@ -1599,7 +1595,7 @@ impl Mercury {
                 let was_open = self.commands.is_open();
                 let (task, action) = self.commands.update(message);
                 let effect = action.map(|command| self.palette_command(command)).unwrap_or_else(Task::none);
-                let restore_composer = was_open && !self.commands.is_open() && action.is_none_or(|command| matches!(command, commands::Command::ToggleSidebar | commands::Command::FlipPanes | commands::Command::Files | commands::Command::Review | commands::Command::Stop | commands::Command::QueueCurrent | commands::Command::ResumeQueue));
+                let restore_composer = commands::restore_composer(was_open, self.commands.is_open(), action);
                 let work = Task::batch([task.map(Message::Commands), effect, if restore_composer { widget::operation::focus(COMPOSER_ID) } else { Task::none() }]);
                 return if self.commands.is_open() { Task::batch([work, Task::perform(async { tokio::task::yield_now().await; }, |_| Message::FocusCommands)]) } else { work };
             }

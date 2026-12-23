@@ -42,6 +42,7 @@ pub enum Command {
     Terminal,
     NewTerminal,
     Stop,
+    Decide(bool),
     QueueCurrent,
     ResumeQueue,
     Shortcuts,
@@ -124,6 +125,18 @@ impl Item {
     fn rank(&self, needle: &str) -> u8 {
         if needle.is_empty() {
             return 100;
+        }
+        // Fuzzy search must not turn a partial query into a tool decision.
+        if matches!(self.command, Command::Decide(_)) {
+            return if [self.label, tr(self.label)]
+                .into_iter()
+                .chain(self.keywords.iter().copied())
+                .any(|name| name.to_lowercase() == needle)
+            {
+                100
+            } else {
+                0
+            };
         }
         let alias = match self.command {
             Command::Artifacts => Some("Library"),
@@ -282,6 +295,14 @@ const ITEMS: &[Item] = &[
         Some("escape"),
         "debug-stop"
     ),
+    Item {
+        keep_open: true,
+        ..item!(Decide(false), Commands, "Deny", &["decline"], None, "shield")
+    },
+    Item {
+        keep_open: true,
+        ..item!(Decide(true), Commands, "Allow once", &["approve"], None, "shield")
+    },
     item!(
         QueueCurrent,
         Commands,
@@ -358,8 +379,103 @@ const ITEMS: &[Item] = &[
     ),
 ];
 
+pub(super) fn restore_composer(was_open: bool, is_open: bool, command: Option<Command>) -> bool {
+    was_open
+        && !is_open
+        && command.is_none_or(|action| {
+            matches!(
+                action,
+                Command::ToggleSidebar
+                    | Command::FlipPanes
+                    | Command::Files
+                    | Command::Review
+                    | Command::Stop
+                    | Command::Decide(_)
+                    | Command::QueueCurrent
+                    | Command::ResumeQueue
+            )
+        })
+}
+
+// Bind the two keyboard actions to the card visible when the palette opens.
+// A later prompt must never inherit the user's selection, even on reconnect.
+struct PendingReview {
+    owner: std::sync::Weak<crate::remote::Connection>,
+    session: String,
+    epoch: u64,
+    generation: u64,
+    call: mercury_engine::ToolCall,
+}
+
+impl PendingReview {
+    fn capture(app: &crate::Mercury) -> Option<Self> {
+        let [approval] = app.approvals.as_slice() else {
+            return None;
+        };
+        let review = Self {
+            owner: std::sync::Arc::downgrade(app.chat.connection.as_ref()?),
+            session: app.current.as_ref()?.id.clone(),
+            epoch: app.run_id,
+            generation: approval.generation,
+            call: approval.call.clone(),
+        };
+        review.current(app).then_some(review)
+    }
+
+    fn current(&self, app: &crate::Mercury) -> bool {
+        let [approval] = app.approvals.as_slice() else {
+            return false;
+        };
+        matches!(app.screen, Screen::Chat | Screen::CommandCenter)
+            && app
+                .current
+                .as_ref()
+                .is_some_and(|chat| chat.id == self.session)
+            && self.generation == approval.generation
+            && self.call == approval.call
+            && self.owner.upgrade().is_some_and(|owner| {
+                app.plugin_target_is_current(&owner, &self.session, self.epoch)
+            })
+    }
+}
+
+impl crate::Mercury {
+    pub(super) fn refresh_palette_context(&mut self) {
+        if !self.commands.is_open() {
+            self.commands.review = PendingReview::capture(self);
+        } else if self
+            .commands
+            .review
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.commands.review = None;
+        }
+        let context = self.palette_context();
+        self.commands.set_context(context);
+        self.commands
+            .set_bindings(self.shortcuts.palette_bindings());
+    }
+
+    pub(super) fn answer_palette_review(&mut self, allow: bool) -> Task<crate::Message> {
+        let Some(review) = self.commands.review.take() else {
+            return Task::none();
+        };
+        self.commands.close();
+        if !review.current(self) {
+            return Task::none();
+        }
+        self.update(crate::Message::Approve(
+            review.call.id,
+            review.generation,
+            allow,
+        ))
+    }
+}
+
 #[derive(Default)]
 pub struct Commands {
+    review: Option<PendingReview>,
     open: bool,
     query: String,
     selected: usize,
@@ -375,6 +491,7 @@ impl Commands {
         widget::operation::focus(INPUT_ID)
     }
     pub fn close(&mut self) {
+        self.review = None;
         self.open = false;
         self.query.clear();
         self.selected = 0;
@@ -477,6 +594,7 @@ impl Commands {
             Command::NewSession | Command::OpenFolder => !self.context.running,
             Command::AttachFile => self.context.can_attach,
             Command::Stop => self.context.running,
+            Command::Decide(_) => self.review.is_some(),
             Command::QueueCurrent => self.context.composer_has_text,
             Command::ResumeQueue => self.context.queued && !self.context.running,
             _ => true,
@@ -594,6 +712,9 @@ impl Commands {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+            if let (Command::Decide(_), Some(review)) = (command, &self.review) {
+                contents = contents.push(text(review.call.name.as_str()).size(12).color(p.muted));
+            }
             if item.command == Command::Terminal {
                 contents = contents.push(
                     text(if self.context.terminal_visible {
@@ -732,6 +853,150 @@ pub fn key_message(event: &keyboard::Event) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_focus_after_a_decision_or_dismissal_without_stealing_from_other_screens() {
+        for action in [Some(Command::Decide(true)), Some(Command::Decide(false)), None] {
+            assert!(restore_composer(true, false, action));
+            assert!(!restore_composer(false, false, action));
+            assert!(!restore_composer(true, true, action));
+        }
+        assert!(!restore_composer(true, false, Some(Command::Settings)));
+    }
+
+    #[tokio::test]
+    async fn keyboard_decisions_require_the_original_visible_tool_and_connection() {
+        use crate::{
+            Approval, Message as AppMessage, ToolCall,
+            interaction_tests::{Window, element_texts, in_isolated_profile},
+        };
+        if !in_isolated_profile() {
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+        let config = mercury_engine::Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "keyboard-fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let (gateway, _owner) = crate::interaction_tests::start_local_profile(config.clone()).await;
+        let mut window = Window::new();
+        window
+            .until(|app| app.chat.ready && app.current.is_some())
+            .await;
+        let app = &mut window.app;
+        app.screen = Screen::Chat;
+        app.composer = iced::widget::text_editor::Content::with_text("Draft to keep");
+        let approval = || Approval {
+            generation: 17,
+            call: ToolCall {
+                id: "request-3".into(),
+                name: "list_files".into(),
+                arguments: "private arguments".into(),
+            },
+        };
+        let open = |app: &mut crate::Mercury, query: &str| {
+            let _ = app.update(AppMessage::OpenCommands);
+            let _ = app.update(AppMessage::Commands(Message::Query(query.into())));
+            app.commands.selected_command()
+        };
+        // New prompts cannot change the meaning of an already open palette.
+        assert_eq!(open(app, "Allow once"), None);
+        app.approvals.push(approval());
+        app.refresh_palette_context();
+        assert!(app.commands.review.is_none());
+        let _ = app.update(AppMessage::Commands(Message::Close));
+        app.approvals.push(approval());
+        assert_eq!(open(app, "Deny"), None);
+        app.commands.close();
+        app.approvals.pop();
+
+        assert_eq!(open(app, "Deny"), Some(Command::Decide(false)));
+        let labels = element_texts(app.commands.card(false, false).map(AppMessage::Commands));
+        assert!(labels.iter().any(|label| label == "list_files"));
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains("private arguments"))
+        );
+        let _ = app.update(AppMessage::Commands(Message::Close));
+        assert!(app.commands.review.is_none());
+        assert_eq!(app.composer.text(), "Draft to keep");
+
+        assert_eq!(open(app, "Allow once"), Some(Command::Decide(true)));
+        app.approvals[0].generation += 1;
+        let _ = app.update(AppMessage::Commands(Message::Activate));
+        assert!(app.commands.review.is_none());
+        assert!(app.commands.is_open());
+        app.approvals[0].generation -= 1;
+        app.refresh_palette_context();
+        assert_eq!(app.commands.selected_command(), None);
+        app.commands.close();
+
+        assert_eq!(open(app, "approve"), Some(Command::Decide(true)));
+        let review = app.commands.review.take().unwrap();
+        assert!(review.current(app));
+        app.approvals[0].call.arguments.push('!');
+        assert!(!review.current(app));
+        app.approvals[0] = approval();
+        app.approvals.push(approval());
+        assert!(!review.current(app));
+        app.approvals.pop();
+        app.run_id += 1;
+        assert!(!review.current(app));
+        app.run_id -= 1;
+        app.chat.ready = false;
+        assert!(!review.current(app));
+        app.chat.ready = true;
+        app.screen = Screen::Provider;
+        assert!(!review.current(app));
+        app.screen = Screen::CommandCenter;
+        assert!(review.current(app));
+        app.current.as_mut().unwrap().id.push('2');
+        assert!(!review.current(app));
+        app.current.as_mut().unwrap().id.pop();
+        assert!(review.current(app));
+        let old = app.chat.connection.replace(crate::remote::Connection::new(
+            root,
+            crate::remote::Route::Local,
+            config,
+        ));
+        assert!(!review.current(app));
+        app.commands.review = Some(review);
+        let stale = app.answer_palette_review(true);
+        assert!(iced_runtime::task::into_stream(stale).is_none());
+        app.chat.connection = old;
+        assert_eq!(open(app, "Deny"), Some(Command::Decide(false)));
+        let (_, decision) = app.commands.update(Message::Activate);
+        assert_eq!(decision, Some(Command::Decide(false)));
+        let task = app.palette_command(decision.unwrap());
+        assert!(iced_runtime::task::into_stream(task).is_some());
+        assert!(!app.commands.is_open());
+        assert!(app.commands.review.is_none());
+        assert!(iced_runtime::task::into_stream(app.answer_palette_review(false)).is_none());
+        assert_eq!(app.composer.text(), "Draft to keep");
+        window.dispatch(AppMessage::Close);
+        drop(window);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn tool_decisions_do_not_match_partial_or_unrelated_searches() {
+        for (decision, label, alias) in [
+            (false, "Deny", "decline"),
+            (true, "Allow once", "approve"),
+        ] {
+            let item = ITEMS.iter().find(|item| item.command == Command::Decide(decision)).unwrap();
+            assert_eq!(item.rank(""), 100);
+            assert_eq!(item.rank(&label.to_lowercase()), 100);
+            assert_eq!(item.rank(&tr(label).to_lowercase()), 100);
+            assert_eq!(item.rank(alias), 100);
+            for partial in ["a", "tool", "allow", "de", "approval", "once", "approv", "settings"] {
+                assert_eq!(item.rank(partial), 0);
+            }
+        }
+    }
+
     #[test]
     fn original_score_grades_and_all_terms_match() {
         assert_eq!(score("Tools", &[], "tools"), 100);

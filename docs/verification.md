@@ -15,6 +15,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Surface | Current owner | Verification |
 | --- | --- | --- |
 | Desktop windows, profile client, and settings | [Architecture](architecture.md) and [first chat](first-chat.md) | [Desktop interaction tests](../crates/desktop/src/interaction_tests.rs) and packaged startup checks in [Build](../.github/workflows/build.yml) |
+| Keyboard tool review, stale requests and reconnects | [First chat](first-chat.md) | [Command palette](../crates/desktop/src/commands.rs) and [two desktop viewers](../crates/desktop/src/interaction_tests.rs) |
 | Simplified and Traditional Chinese | [简体中文](first-chat.zh-CN.md), [繁體中文](first-chat.zh-TW.md) and [language selection](first-chat.md#choose-your-language) | [Catalog and preference tests](../crates/desktop/src/i18n.rs), [welcome screen](../crates/desktop/src/onboarding.rs), [input method](../crates/desktop/src/wayland.rs), [history search](../crates/engine/src/history_search.rs) |
 | Local Rust dictation, wake phrases and voice notes | [Native voice setup](native-voice.md) and [recorder](../crates/desktop/src/voice/recorder.rs) | [Model cache tests](../crates/engine/src/transcribe.rs), [speech crate tests](../crates/native-speech/src/lib.rs) and [wake probe](../crates/native-speech/examples/wake_probe.rs) |
 | Engine turns, tool approvals and model adapters | [Turn ownership](architecture.md#send-run-and-save) and [engine](../crates/engine/src/lib.rs) | [Turn fixtures](../crates/engine/tests/turn.rs) |

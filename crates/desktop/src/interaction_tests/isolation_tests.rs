@@ -44,3 +44,23 @@ pub(crate) fn isolated_ui_test(run: impl FnOnce()) {
         run();
     }
 }
+
+/// Use the regular local gateway in the isolated child's profile. Keep its
+/// owner connection alive until the test closes the window.
+pub(crate) async fn start_local_profile(
+    config: mercury_engine::Config,
+) -> (
+    mercury_gateway::GatewayHost,
+    mercury_gateway::owner::OwnerConnection,
+) {
+    let root = std::path::PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    crate::Preferences::save(&config, None).unwrap();
+    let gateway = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let owner = gateway
+        .start_profile(mercury_gateway::GatewayConfig::new(&root, config))
+        .await
+        .unwrap();
+    (gateway, owner)
+}

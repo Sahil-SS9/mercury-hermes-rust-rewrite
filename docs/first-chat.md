@@ -137,6 +137,8 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 
 To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
+When a single **Approval required** card appears, read the tool and its arguments. Open the command palette and type the full action name, **Deny** or **Allow once**. Check the tool name beside the highlighted action and press Enter. Esc leaves the request pending. After a reconnect or a change of request, reopen the palette to review the current card. If several cards are pending, use the buttons on each card.
+
 In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 
 When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
