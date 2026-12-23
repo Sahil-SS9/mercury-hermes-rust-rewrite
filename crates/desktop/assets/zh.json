@@ -2098,6 +2098,7 @@
   ["Stop the current response before switching session tabs.", "请先停止当前回复再切换会话标签页。", "請先停止目前回覆再切換工作階段分頁。"],
   ["Stop the current response before switching sessions.", "切换会话前请先停止当前回复。", "切換工作階段前請先停止目前回覆。"],
   ["Stopped", "已停止", "已停止"],
+  ["Stopped waiting for the reply. The request may still have been sent.", "已停止等待回复。请求可能仍已发送。", "已停止等待回覆。請求可能仍已傳送。"],
   ["Stopped. Partial response saved.", "已停止。已保存部分回复。", "已停止。已儲存部分回覆。"],
   ["Stopping", "正在停止", "正在停止"],
   ["Storage is full. The turn could not be saved.", "存储空间已满。无法保存本轮对话。", "儲存空間已滿。無法儲存本輪對話。"],

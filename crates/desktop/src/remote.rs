@@ -1037,7 +1037,8 @@ pub(super) enum Update {
     AccessWithdrawn,
     SignedOut,
     Created(Result<String, String>),
-    Submitted(String, Result<Value, String>),
+    Submitted(u64, String, Result<Value, String>),
+    SubmissionCancelled(u64),
     Renamed(Result<String, String>),
     Controlled(Result<Value, String>),
     Listed(Result<Value, String>),
@@ -1084,6 +1085,16 @@ pub fn cache(root: &Path, key: &str) -> PathBuf {
         ));
     }
     path
+}
+
+/// Remove one deliberately purged gateway cache. A missing directory is already gone; any other
+/// failure is returned so the caller can report it instead of claiming the purge succeeded.
+pub(super) fn remove_cache(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn session_timestamp(value: &Value) -> Option<String> {

@@ -1490,3 +1490,18 @@ async fn prepared_snapshots_keep_authority_and_drop_wire_history() {
     assert!(matches!(prepare_snapshot(json!({"native_history":false,"messages":[]})).await,
         Update::Snapshot { history: Err(_), .. }));
 }
+
+#[test]
+fn cache_removal_treats_absence_as_done_and_reports_other_failures() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing");
+    assert_eq!(remove_cache(&missing), Ok(()), "a missing cache is already gone");
+    let file = home.path().join("cache-file");
+    std::fs::write(&file, b"not a directory").unwrap();
+    assert!(remove_cache(&file).is_err(), "a non-directory at the cache path is a failed purge");
+    assert!(file.exists(), "the failed path is left for the caller to report");
+    let cache = home.path().join("cache-dir");
+    std::fs::create_dir_all(cache.join("nested")).unwrap();
+    assert_eq!(remove_cache(&cache), Ok(()));
+    assert!(!cache.exists());
+}

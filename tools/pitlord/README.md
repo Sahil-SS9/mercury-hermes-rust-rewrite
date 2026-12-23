@@ -34,6 +34,8 @@ When moving [plugin catalog tests](../../crates/engine/src/plugins/updates/catal
 
 The [rename rollout](../../docs/mercury-rename-plan.md) started with a naming-only baseline. Both gates now run without a baseline. New paths, case variations and changed occurrences require review even when a file already contains an exception.
 
+The [Python-host registration tests](../../crates/python-host/tests/plugin.rs) exercise the existing plugin protocol during activation, refusal and session replay. When extending these cases, recount the existing test-path literals without broadening their patterns or changing the [capability contract](../../crates/python-host/README.md#capability-contract).
+
 ## Rust source boundaries
 
 [Policy](policy.json) composes the shared adoption rules with [Mercury's source rules](semantic.json). File ownership follows the source roots. The gateway assembly includes the CLI, bundled registration and its integration tests. The gateway core contains the profile owner and shared messaging behavior. Stock adapters, the Reliquary adapter and shared Telegram transport have distinct responsibilities. The CLIProxyAPI provider and its launchers have separate ownership areas. The launcher crate assembles gateway and desktop binaries with the provider. Stock messaging adapters stay independent of both. New shared support files under `crates/` are covered when they are outside the named roles.
