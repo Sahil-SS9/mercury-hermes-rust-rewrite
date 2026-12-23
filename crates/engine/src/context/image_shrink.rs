@@ -182,7 +182,8 @@ impl ImageShrinks {
         }
         kept.extend(moved);
         let cap = SHRUNK_IMAGE_CACHE_MAX.max(touched.len());
-        while kept.len() > cap { kept.pop_front(); }
+        let excess = kept.len().saturating_sub(cap);
+        kept.drain(..excess);
         *entries = kept;
     }
 }
@@ -197,7 +198,7 @@ fn content_image_url(part: &Value) -> Option<String> {
     let url = match part["type"].as_str() {
         Some("image_url" | "input_image") => match &part["image_url"] {
             Value::String(url) => url.as_str(),
-            value if value.is_object() => value["url"].as_str()?,
+            Value::Object(object) => object.get("url")?.as_str()?,
             _ => return None,
         },
         _ => return None,
@@ -300,28 +301,18 @@ fn encode_within(image: DynamicImage, target_bytes: usize) -> String {
     let source_width = image.width();
     let source_height = image.height();
     let longest = source_width.max(source_height).max(1);
-    let mut scale = if longest > MAX_IMAGE_DIMENSION {
-        MAX_IMAGE_DIMENSION as f64 / longest as f64
-    } else {
-        1.0
-    };
+    let mut scale = (MAX_IMAGE_DIMENSION as f64 / longest as f64).min(1.0);
     let rgb = image.to_rgb8();
     let mut best: Option<String> = None;
     for _ in 0..MAX_ENCODE_STEPS {
         let width = ((source_width as f64 * scale).round() as u32).max(1);
         let height = ((source_height as f64 * scale).round() as u32).max(1);
-        let resized = if scale < 1.0 {
-            imageops::resize(&rgb, width, height, FilterType::Triangle)
-        } else {
-            rgb.clone()
-        };
+        let resized = imageops::resize(&rgb, width, height, FilterType::Triangle);
         let mut encoded = Vec::new();
         let mut encoder = JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY);
         encoder.encode_image(&resized).expect("encode jpeg");
         let url = format!("{JPEG_PREFIX}{}", STANDARD.encode(&encoded));
-        if best.as_ref().is_none_or(|current| url.len() < current.len()) {
-            best = Some(url);
-        }
+        best = best.into_iter().chain(std::iter::once(url)).min_by_key(|candidate| candidate.len());
         if best.as_ref().is_some_and(|current| current.len() <= target_bytes) { break; }
         let ratio = (target_bytes as f64 / best.as_ref().expect("encoded candidate").len() as f64).sqrt();
         scale = (scale * ratio).min(scale * 0.9);
@@ -381,7 +372,7 @@ pub(crate) fn compute_payload_image_target_bytes(
             let budget_from_cap = (min_per_image * lengths.len()).max(headroom);
             budget_from_cap.min(total_img * 65 / 100)
         } else {
-            if crosses_cap && limit > non_image {
+            if crosses_cap {
                 min_per_image = min_per_image
                     .min((((limit - non_image) * 60 / 100) / lengths.len()).max(16 * 1024));
             }
@@ -613,6 +604,8 @@ mod tests {
         assert_eq!(water_fill(&[600_000, 1_000_000], 1_000_000, 1_000_000), None);
         assert_eq!(water_fill(&[10_000_000], 5_000_000, 0), Some(IMAGE_SHRINK_TARGET_BYTES));
         assert_eq!(water_fill(&[100, 200], 1_000, 0), None);
+        assert_eq!(water_fill(&[50, 10_000, 10_000], 1_001, 0), Some(475),
+            "a multi-image split keeps the integer remainder out of the share");
     }
 
     #[test]
@@ -652,6 +645,46 @@ mod tests {
         }
         assert_eq!(compute_payload_image_target_bytes(&[], 5_000_000, "413", false), None);
         assert_eq!(compute_payload_image_target_bytes(&[0, 0], 5_000_000, "413", false), None);
+    }
+
+    #[test]
+    fn payload_image_target_bytes_covers_exact_budget_boundaries() {
+        let mib = 1024 * 1024;
+        // The no-limit non-aggressive budget is capped at 4 MiB in total, and falls below it
+        // as soon as 45% of the inline image bytes fits under that cap.
+        assert_eq!(compute_payload_image_target_bytes(&[10_000_000, 10_000_000], 20_000_000, "413", false),
+            Some(2_097_152), "default 4 MiB total image budget");
+        assert_eq!(compute_payload_image_target_bytes(&[4_000_000, 4_000_000], 8_000_000, "413", false),
+            Some(1_800_000), "just below the default total budget");
+        // An inline image share below 15% of the request is left alone; exactly 15% is kept.
+        assert_eq!(compute_payload_image_target_bytes(&[300_000], 2_000_000, "413", false),
+            Some(135_000), "exactly 15% image share");
+        assert_eq!(compute_payload_image_target_bytes(&[300_000], 2_000_001, "413", false),
+            None, "just below 15% image share");
+        assert_eq!(compute_payload_image_target_bytes(&[300_000], 1_999_999, "413", false),
+            Some(135_000), "just above 15% image share");
+        // Non-image bytes exactly at the declared limit leave no room to shrink into.
+        let limit = mib;
+        assert_eq!(compute_payload_image_target_bytes(&[500_000], limit + 500_000, "Request in excess of 1MB", false),
+            None, "non-image data exactly at the declared limit");
+        assert_eq!(compute_payload_image_target_bytes(&[500_000], limit - 1 + 500_000, "Request in excess of 1MB", false),
+            Some(131_072), "one byte of headroom below the limit");
+        assert_eq!(compute_payload_image_target_bytes(&[500_000], limit + 1 + 500_000, "Request in excess of 1MB", false),
+            None, "non-image data over the declared limit");
+        // 70% of the declared limit is where non-aggressive headroom switches formulas.
+        let safe_body = limit * 70 / 100;
+        assert_eq!(compute_payload_image_target_bytes(&[300_000, 300_000], safe_body - 1 + 600_000,
+            "Request in excess of 1MB", false), Some(16_384), "just below 70% headroom");
+        assert_eq!(compute_payload_image_target_bytes(&[300_000, 300_000], safe_body + 600_000,
+            "Request in excess of 1MB", false), Some(133_693), "at 70% headroom");
+        // Aggressive mode's per-image floor is 16 KiB.
+        let diff_for_floor = 27_308;
+        let non_image = limit - diff_for_floor;
+        assert_eq!(compute_payload_image_target_bytes(&[40_000], non_image + 40_000, "Request in excess of 1MB", true),
+            Some(16_384), "aggressive per-image floor");
+        let non_image = limit - (diff_for_floor + 1);
+        assert_eq!(compute_payload_image_target_bytes(&[40_000], non_image + 40_000, "Request in excess of 1MB", true),
+            Some(16_385), "one byte above the aggressive per-image floor");
     }
 
     #[test]
@@ -810,6 +843,80 @@ mod tests {
     }
 
     #[test]
+    fn dimension_limit_accepts_exactly_max_and_resizes_one_pixel_over() {
+        let at_limit = png_url(MAX_IMAGE_DIMENSION, 2, 61);
+        assert!(matches!(shrink_data_url(&at_limit, 10_000_000), ShrinkOutcome::Unchanged),
+            "exactly 8000 pixels needs no resize and fits the budget");
+        let at_limit_vertical = png_url(2, MAX_IMAGE_DIMENSION, 62);
+        assert!(matches!(shrink_data_url(&at_limit_vertical, 10_000_000), ShrinkOutcome::Unchanged),
+            "exactly 8000 pixels high needs no resize either");
+        let at_limit_image = image::load_from_memory(&noise_png(MAX_IMAGE_DIMENSION, 2, 63)).unwrap();
+        let encoded = encode_within(at_limit_image, usize::MAX);
+        let (_, data) = data_url_parts(&encoded).unwrap();
+        let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!(image.width(), MAX_IMAGE_DIMENSION, "exactly 8000 is not downscaled");
+        assert_eq!(image.height(), 2);
+        let one_over = png_url(MAX_IMAGE_DIMENSION + 1, 2, 65);
+        match shrink_data_url(&one_over, 10_000_000) {
+            ShrinkOutcome::Shrunk(shrunk) => {
+                let (_, data) = data_url_parts(&shrunk).unwrap();
+                let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+                assert_eq!(image.width(), MAX_IMAGE_DIMENSION, "one pixel over is scaled to 8000");
+                assert_eq!(image.height(), 2);
+            }
+            _ => panic!("one pixel over the dimension limit is resized"),
+        }
+        let one_over_vertical = png_url(2, MAX_IMAGE_DIMENSION + 1, 67);
+        match shrink_data_url(&one_over_vertical, 10_000_000) {
+            ShrinkOutcome::Shrunk(shrunk) => {
+                let (_, data) = data_url_parts(&shrunk).unwrap();
+                let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+                assert_eq!(image.width(), 2);
+                assert_eq!(image.height(), MAX_IMAGE_DIMENSION, "one pixel over is scaled to 8000 high");
+            }
+            _ => panic!("one pixel over the height limit is resized"),
+        }
+    }
+
+    #[test]
+    fn multi_step_encoding_keeps_the_smallest_candidate() {
+        use image::{codecs::jpeg::JpegEncoder, imageops, imageops::FilterType};
+        let image = image::load_from_memory(&noise_png(320, 240, 71)).unwrap();
+        let rgb = image.to_rgb8();
+        let first = encode_within(image.clone(), usize::MAX);
+        let target = first.len() / 8;
+        let best = encode_within(image.clone(), target);
+        let dimensions = |url: &str| {
+            let (_, data) = data_url_parts(url).unwrap();
+            let decoded = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+            (decoded.width(), decoded.height())
+        };
+        let mut candidates = Vec::new();
+        let mut scale: f64 = 1.0;
+        for _ in 0..MAX_ENCODE_STEPS {
+            let width = ((320.0 * scale).round() as u32).max(1);
+            let height = ((240.0 * scale).round() as u32).max(1);
+            let resized = imageops::resize(&rgb, width, height, FilterType::Triangle);
+            let mut encoded = Vec::new();
+            JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY).encode_image(&resized).unwrap();
+            candidates.push((format!("{JPEG_PREFIX}{}", STANDARD.encode(&encoded)), width, height));
+            let smallest = candidates.iter().min_by_key(|(url, _, _)| url.len()).unwrap();
+            if smallest.0.len() <= target { break; }
+            let ratio = (target as f64 / smallest.0.len() as f64).sqrt();
+            scale = (scale * ratio).min(scale * 0.9);
+        }
+        let expected = candidates.iter().min_by_key(|(url, _, _)| url.len()).unwrap();
+        assert_eq!(&best, &expected.0, "the smallest candidate by URL length wins");
+        assert_eq!(dimensions(&best), (expected.1, expected.2),
+            "the winning candidate keeps its selected dimensions");
+        assert!(best.len() < first.len(), "a later scaled candidate beats the first: {} < {}", best.len(), first.len());
+        assert!(best.len() <= target, "multi-step scaling reaches the target: {} <= {target}", best.len());
+        assert_eq!(dimensions(&first), (320, 240));
+        let (width, height) = dimensions(&best);
+        assert!(width < 320 && height < 240, "the winning candidate was produced after a downscale");
+    }
+
+    #[test]
     fn gif_images_are_decoded_and_dimension_oversize_is_resized() {
         let url = format!("data:image/gif;base64,{}", STANDARD.encode(solid_gif(9000, 2)));
         match shrink_data_url(&url, 10_000_000) {
@@ -838,6 +945,7 @@ mod tests {
         for (before, after, changed, failed, expected) in [
             (1_000, 970, 1, 0, true),
             (1_000, 1_000, 0, 0, false),
+            (1_000, 999, 1, 0, true),
             (1_000, 949, 1, 1, true),
             (1_000, 945, 1, 1, true),
             (1_000, 950, 1, 1, false),
@@ -914,6 +1022,51 @@ mod tests {
         assert_eq!(untouched[0]["content"][0]["image_url"]["url"], small);
         let mut text_only = vec![json!({"role":"user","content":"no images"})];
         assert!(shrink_pass(&mut text_only, 100).is_none());
+    }
+
+    #[test]
+    fn shrink_pass_counts_shrunk_unchanged_and_failed_images_at_the_five_percent_boundary() {
+        let target = 86_000;
+        let shrinkable = png_url(240, 180, 51);
+        let shrunk = match shrink_data_url(&shrinkable, target) {
+            ShrinkOutcome::Shrunk(shrunk) => shrunk,
+            _ => panic!("the noisy PNG should shrink"),
+        };
+        let unchanged = png_url(80, 60, 53);
+        assert!(matches!(shrink_data_url(&unchanged, target), ShrinkOutcome::Unchanged));
+        let saved = shrinkable.len() - shrunk.len();
+        assert!(saved > 0);
+        let prefix = "data:image/png;base64,";
+        let failed_len = 20 * saved - shrinkable.len() - unchanged.len();
+        assert!(failed_len > prefix.len());
+        let failed = format!("{prefix}{}", "A".repeat(failed_len - prefix.len()));
+        assert!(matches!(shrink_data_url(&failed, target), ShrinkOutcome::Failed));
+        let before = shrinkable.len() + unchanged.len() + failed.len();
+        let after = shrunk.len() + unchanged.len() + failed.len();
+        assert_eq!((before - after) * 100, before * 5, "the fixture is exactly a 5% saving");
+        assert!(!partial_image_progress(before, after, 1, 1),
+            "the failed image's bytes and failure count are part of partial progress");
+
+        let originals = vec![shrinkable.clone(), unchanged.clone(), failed.clone()];
+        let mut refused = image_messages(&originals);
+        assert!(shrink_pass(&mut refused, target).is_none(), "exactly 5% saving is refused");
+        assert_eq!(refused, image_messages(&originals), "a refused pass writes nothing");
+
+        let shorter_failed = format!("{prefix}{}", "A".repeat(failed_len - 1 - prefix.len()));
+        let before_ok = shrinkable.len() + unchanged.len() + shorter_failed.len();
+        let after_ok = shrunk.len() + unchanged.len() + shorter_failed.len();
+        assert!(partial_image_progress(before_ok, after_ok, 1, 1),
+            "a larger saving with the same failed image is accepted");
+        let originals = vec![shrinkable.clone(), unchanged.clone(), shorter_failed.clone()];
+        let mut accepted = image_messages(&originals);
+        let replacements = shrink_pass(&mut accepted, target).expect("more than 5% saving is accepted");
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(replacements[0], (shrinkable, shrunk));
+        assert_eq!(accepted[0]["content"][0]["image_url"]["url"], replacements[0].1);
+        assert_eq!(accepted[0]["content"][1]["image_url"]["url"], unchanged,
+            "the unchanged image is part of the total and stays unchanged");
+        assert_eq!(accepted[0]["content"][2]["image_url"]["url"], shorter_failed,
+            "the failed image is part of the total and stays unchanged");
     }
 
     fn urls(prefix: &str, count: usize, fill: &str) -> Vec<String> {
@@ -1041,6 +1194,7 @@ mod tests {
         let extra: Vec<String> = vec!["data:image/png;base64,EXTRA".into()];
         cache.record(&route, &[(extra[0].clone(), "data:image/jpeg;base64,EXTRA_S".into())], &[]);
         assert_eq!(cache.routes.values().next().unwrap().len(), SHRUNK_IMAGE_CACHE_MAX);
+        assert!(cache.routes.values().all(|entries| entries.len() <= SHRUNK_IMAGE_CACHE_MAX));
         let mut rebuilt = image_messages(&all_orig);
         assert_eq!(cache.apply(&mut rebuilt, &route), 31, "nine oldest unused entries were evicted");
         let first_unmapped = rebuilt[0]["content"].as_array().unwrap().iter().take(9).enumerate()

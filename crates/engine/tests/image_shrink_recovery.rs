@@ -21,6 +21,7 @@ use std::{
 use tempfile::tempdir;
 
 const RECORDED_413: &str = "Error code: 413 - {'status': 413, 'message': \"Request in excess of 10MB. That's too big.\"}";
+const FIXTURE_REQUEST_LIMIT: usize = 8;
 
 type Seen = Arc<Mutex<Vec<(usize, Value)>>>;
 
@@ -82,7 +83,15 @@ fn success(body: &str) -> Response {
 async fn model(State(fixture): State<Fixture>, body: Bytes) -> Response {
     let length = body.len();
     let request: Value = serde_json::from_slice(&body).expect("json request");
-    fixture.seen.lock().unwrap().push((length, request));
+    let count = {
+        let mut seen = fixture.seen.lock().unwrap();
+        seen.push((length, request));
+        seen.len()
+    };
+    if count >= FIXTURE_REQUEST_LIMIT {
+        // Stop a mutated retry loop so the test can assert its exact request bound.
+        return success("Water reflections look great");
+    }
     if length > fixture.cap {
         return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({
             "error": {"status": 413, "message": fixture.message}
@@ -251,7 +260,8 @@ async fn a_byte_cap_that_persists_is_bounded_and_keeps_the_failed_draft() {
     assert!(reason.contains("too large for the provider"), "{reason}");
     assert!(reason.contains("HTTP 413, limit 10 MB"), "{reason}");
     let requests = std::mem::take(&mut *seen.lock().unwrap());
-    assert_eq!(requests.len(), 3, "two bounded image shrink retries and then one no-op compaction retry, got {}", requests.len());
+    assert_eq!(requests.len(), 3,
+        "two bounded image shrink retries and then one no-op compaction retry, got {} (limit {FIXTURE_REQUEST_LIMIT})", requests.len());
     assert!(requests[1].0 < requests[0].0, "the shrunken retry is smaller");
     let after_images = assistant_images(&requests[1].1);
     assert_eq!(after_images.len(), 2);
