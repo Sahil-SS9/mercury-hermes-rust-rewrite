@@ -5,9 +5,12 @@
 <title>Conversations · Mercury</title>
 <style nonce="__NONCE__">
 :root { color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; --line:color-mix(in srgb,CanvasText 18%,Canvas); --active:light-dark(#e4eafe,#253462) }
+[hidden] { display:none !important }
 body { margin:auto; max-width:78rem; padding:1rem }
 header, main { display:flex; gap:1rem; justify-content:space-between }
 header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+#profile-settings { align-items:center; gap:.4rem }
+#profile-summary { margin:.4rem 0 0; color:GrayText }
 nav { width:17rem; flex:none }
 #inbox { margin-block:1rem }
 #inbox summary { cursor:pointer; font-weight:bold; padding-block:.5rem }
@@ -30,9 +33,19 @@ button:disabled { opacity:.6; cursor:wait }
 button,h2,article { overflow-wrap:anywhere }
 article { border-bottom:1px solid var(--line); padding-block:1rem }
 article p { white-space:pre-wrap; margin:.35rem 0 }
+#controls { display:grid; gap:.5rem; margin-bottom:1rem }
+.control { border:1px solid var(--line); border-radius:.5rem; padding:.75rem }
+.control pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:.4rem 0; font:inherit }
+.control textarea { margin:.35rem 0 }
+#pending { margin:.35rem 0; padding-left:1.2rem }
+#pending li { overflow-wrap:anywhere }
+#file { display:block; margin:.35rem 0 }
 @media(max-width:44rem){ main{display:block} nav{width:auto} section{padding:0} #chats{max-height:32vh;overflow:auto} }
 </style>
-<header><strong>Mercury</strong><form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
+<header><strong>Mercury</strong>
+<span id="profile-settings" hidden><label for="profile">Profile</label><select id="profile"></select></span>
+<form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
+<p id="profile-summary"></p>
 <details id="inbox">
 <summary>Routines Inbox</summary>
 <details id="new-routine" hidden>
@@ -71,9 +84,13 @@ article p { white-space:pre-wrap; margin:.35rem 0 }
 <div id="messages"></div>
 <p id="live"></p>
 <p id="receipt" role="status"></p>
+<div id="controls" aria-live="polite"></div>
 <form id="compose" hidden>
 <label for="prompt">Message</label>
-<textarea id="prompt" rows="3" required></textarea>
+<textarea id="prompt" rows="3"></textarea>
+<label for="file">Attach file</label>
+<input id="file" type="file" multiple>
+<ul id="pending" aria-label="Files to send"></ul>
 <button id="send" disabled>Send</button>
 </form>
 </section>
@@ -85,10 +102,25 @@ const base = location.pathname.replace(/\/?$/, '/');
 el('logout').action = base + 'auth/logout';
 let revision = 0, offset = 0, selected, cursor;
 const known = new Map();
+let profiles = [], activeProfile = '', profilesReady = false;
+let creation, canSend = false;
+const drafts = new Map();
+function draftKey(profile, id) { return profile + '\n' + id; }
+function chatDraft(profile, id) {
+  const key = draftKey(profile, id);
+  if (!drafts.has(key)) drafts.set(key, {id, profile, text:'', attachments:[]});
+  return drafts.get(key);
+}
 function reset() {
   creation = null;
   canSend = false;
   el('new').hidden = true;
+  profiles = [];
+  activeProfile = '';
+  profilesReady = false;
+  el('profile').replaceChildren();
+  el('profile-settings').hidden = true;
+  el('profile-summary').textContent = '';
   for (const chat of drafts.values()) chat.run?.stream?.close();
   drafts.clear();
   resetList();
@@ -100,14 +132,85 @@ function resetList() {
   offset = 0;
   known.clear();
   clearInbox();
+  el('controls').replaceChildren();
+  el('controls').dataset.signature = '';
   el('more').hidden = el('earlier').hidden = true;
   el('chats').replaceChildren();
   el('messages').replaceChildren();
   el('title').textContent = 'Select a conversation';
   el('status').textContent = '';
 }
-const drafts = new Map();
-let creation, canSend = false;
+function updateProfileSummary() {
+  const chosen = profiles.find(profile => profile.name === activeProfile);
+  el('profile-summary').textContent = chosen ? [chosen.name, chosen.model, chosen.provider].filter(Boolean).join(' · ') : '';
+}
+function updateProfilePicker() {
+  el('profile-settings').hidden = !profilesReady || !profiles.length || !canSend;
+}
+function updateNewButton() {
+  el('new').hidden = !canSend || !profilesReady;
+}
+function withProfile(path, profile = activeProfile) {
+  if (!profile) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'profile=' + encodeURIComponent(profile);
+}
+function adoptFallbackDrafts(profile) {
+  if (!profile) return;
+  for (const [key, chat] of [...drafts]) {
+    if (chat.profile !== '') continue;
+    const target = draftKey(profile, chat.id);
+    if (drafts.has(target)) continue;
+    drafts.delete(key);
+    chat.profile = profile;
+    if (chat.run) chat.run.profile = profile;
+    drafts.set(target, chat);
+    if (selected?.state === chat) selected.profile = profile;
+  }
+}
+async function loadProfiles() {
+  const generation = revision;
+  profilesReady = false;
+  updateNewButton();
+  updateProfilePicker();
+  display();
+  try {
+    const response = await fetch(base + 'api/profiles', {mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(15000)});
+    if (generation !== revision) return false;
+    if (response.ok) {
+      const data = await response.json();
+      if (generation !== revision) return false;
+      const rows = Array.isArray(data?.profiles) ? data.profiles.filter(profile => profile && typeof profile.name === 'string' && profile.name) : [];
+      const provisional = activeProfile;
+      profiles = rows;
+      if (!profiles.some(profile => profile.name === activeProfile)) {
+        activeProfile = (profiles.find(profile => profile.is_default) || profiles[0])?.name || '';
+      }
+      if (!provisional && activeProfile) adoptFallbackDrafts(activeProfile);
+      const select = el('profile');
+      select.replaceChildren(...profiles.map(profile => {
+        const option = document.createElement('option');
+        option.value = profile.name;
+        option.textContent = profile.display_name || profile.name;
+        return option;
+      }));
+      select.value = activeProfile;
+    }
+  } catch { /* The configured profile still serves when listing fails. */ }
+  if (generation !== revision) return false;
+  profilesReady = true;
+  updateNewButton();
+  updateProfilePicker();
+  updateProfileSummary();
+  display();
+  return true;
+}
+el('profile').onchange = () => {
+  activeProfile = el('profile').value;
+  updateProfileSummary();
+  resetList();
+  loadIdentity();
+  list();
+};
 async function loadIdentity() {
   const generation = revision;
   try {
@@ -116,42 +219,59 @@ async function loadIdentity() {
     const identity = await response.json();
     if (generation !== revision) return;
     canSend = !!identity.user_id && identity.member_id == null;
-    el('new').hidden = !canSend;
+    updateNewButton();
+    updateProfilePicker();
     display();
   } catch { /* History is still available when identity lookup fails. */ }
 }
+function draftSignature(chat) {
+  return JSON.stringify({
+    text:chat.text,
+    attachments:(chat.attachments || []).map(item => ({name:item.name, path:item.path || null}))
+  });
+}
 function display() {
   const chat = selected?.state;
-  el('compose').hidden = !chat || !canSend;
+  el('compose').hidden = !chat || !canSend || !profilesReady;
   el('live').textContent = chat?.preview || '';
   el('receipt').textContent = chat?.notice || '';
+  renderControls(chat);
+  renderAttachments(chat);
   if (!chat) { el('prompt').value = ''; return; }
   if (el('prompt').value !== chat.text) el('prompt').value = chat.text;
-  el('prompt').readOnly = !!chat.sending;
-  el('send').disabled = !!chat.sending || !!chat.run || !chat.text.trim();
-  el('send').textContent = chat.retry?.text === chat.text ? 'Retry' : 'Send';
+  el('prompt').readOnly = !!chat.sending || !profilesReady;
+  el('send').disabled = !profilesReady || !!chat.sending || !!chat.run || (!chat.text.trim() && !(chat.attachments || []).length);
+  el('send').textContent = chat.retry?.signature === draftSignature(chat) ? 'Retry' : 'Send';
 }
 function post(body, headers = {}) {
   return {method:'POST', headers:{'Content-Type':'application/json', ...headers},
     body:JSON.stringify(body), signal:AbortSignal.timeout(30000)};
 }
+function action(label, click) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
 el('new').onclick = async () => {
-  if (!canSend || el('new').disabled) return;
+  if (!canSend || !profilesReady || el('new').disabled) return;
   const previous = selected;
+  const profile = activeProfile, generation = revision;
+  const current = () => generation === revision;
   creation ??= crypto.randomUUID();
   const key = creation;
   el('new').disabled = true;
   try {
-    const chat = await read('', () => key === creation,
+    const chat = await read(withProfile('', profile), () => key === creation && current(),
       post({title:'New conversation'}, {'Idempotency-Key':key}));
-    if (key !== creation) return;
+    if (key !== creation || !current()) return;
     if (!chat.id) throw Error();
     creation = null;
     el('notice').textContent = '';
     const button = addChat(chat, true);
     if (previous === selected) { button.click(); el('prompt').focus(); }
   } catch {
-    if (key === creation) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
+    if (key === creation && current()) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
   } finally {
     el('new').disabled = false;
   }
@@ -160,26 +280,263 @@ el('prompt').oninput = event => {
   selected.state.text = event.target.value;
   display();
 };
+el('file').onchange = () => {
+  const chat = selected?.state;
+  if (!chat || !canSend || chat.sending || chat.run) return;
+  chat.attachments ??= [];
+  for (const file of el('file').files) chat.attachments.push({name:file.name, file, path:null});
+  el('file').value = '';
+  display();
+};
+function renderAttachments(chat) {
+  const items = chat?.attachments || [];
+  el('pending').replaceChildren(...items.map((item, index) => {
+    const row = document.createElement('li');
+    row.textContent = item.name + (item.path ? ' · ready' : '');
+    if (chat && canSend && !chat.sending) {
+      row.append(' ', action('Remove', () => {
+        chat.attachments.splice(index, 1);
+        display();
+      }));
+    }
+    return row;
+  }));
+  el('file').disabled = !chat || !canSend || !!chat.sending || !!chat.run;
+}
+async function attachStaged(sessionId, name, staged, profile) {
+  const ticketResponse = await fetch(base + withProfile('api/auth/ws-ticket', profile), {
+    method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(15000)
+  });
+  if (!ticketResponse.ok) throw Error('upload');
+  const {ticket} = await ticketResponse.json();
+  if (!ticket) throw Error('upload');
+  const url = new URL(base + withProfile('api/ws?native_dial=1', profile), location.origin);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, ['hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket]);
+    const timer = setTimeout(() => done(null, Error('upload')), 30000);
+    const pending = new Map();
+    let next = 0, settled = false;
+    function done(value, error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close();
+      if (error) reject(error); else resolve(value);
+    }
+    function call(method, params) {
+      return new Promise((resolveCall, rejectCall) => {
+        const id = ++next;
+        pending.set(id, {resolveCall, rejectCall});
+        socket.send(JSON.stringify({jsonrpc:'2.0', id, method, params}));
+      });
+    }
+    socket.onclose = () => done(null, Error('upload'));
+    socket.onerror = () => done(null, Error('upload'));
+    socket.onmessage = async event => {
+      try {
+        const frame = JSON.parse(event.data);
+        if (frame.params?.type === 'gateway.ready') {
+          await call('session.resume', {session_id:sessionId});
+          const attached = await call('file.attach', {session_id:sessionId, name, staged_upload:staged});
+          if (!attached?.path) throw Error('upload');
+          done(attached.path, null);
+          return;
+        }
+        const waiting = frame.id && pending.get(frame.id);
+        if (waiting) {
+          pending.delete(frame.id);
+          if (frame.error) waiting.rejectCall(Error('upload'));
+          else waiting.resolveCall(frame.result);
+        }
+      } catch (error) { done(null, error); }
+    };
+  });
+}
+async function stageAttachments(chat, profile, current) {
+  for (const item of chat.attachments || []) {
+    if (item.path) continue;
+    if (!current()) return;
+    const form = new FormData();
+    form.append('file', item.file, item.name);
+    const response = await fetch(base + withProfile('api/chat/file-upload?session_id=' + encodeURIComponent(chat.id), profile), {
+      method:'POST', mode:'same-origin', cache:'no-store', body:form, signal:AbortSignal.timeout(60000)
+    });
+    if (!current()) return;
+    if (!response.ok) throw Object.assign(Error('upload'), {status:response.status});
+    const data = await response.json();
+    if (!current()) return;
+    if (!data?.staged_upload) throw Error('upload');
+    const attached = await attachStaged(chat.id, item.name, data.staged_upload, profile);
+    if (!current()) return;
+    item.path = attached;
+  }
+}
+function promptId(prompt) {
+  return prompt?.prompt_id || prompt?.request_id;
+}
+function rememberPrompt(run, prompt, kind) {
+  const id = promptId(prompt);
+  if (!id) return;
+  run.pending.set(id, {...prompt, id, kind:prompt?.kind || kind});
+}
+function pendingNotice(run) {
+  const first = run.pending.keys().next().value;
+  if (!first) return '';
+  return run.pending.get(first).kind === 'clarification' ? 'Waiting for your answer.' : 'Waiting for your approval.';
+}
+function controlsSignature(chat) {
+  if (!canSend || !chat?.run?.pending) return '';
+  return [...chat.run.pending.values()]
+    .map(prompt => [prompt.id, prompt.kind, prompt.sending ? 1 : 0, prompt.error || ''].join(':'))
+    .join('|');
+}
+function renderControls(chat) {
+  const panel = el('controls');
+  const signature = controlsSignature(chat);
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  panel.replaceChildren();
+  if (!canSend || !chat?.run?.pending) return;
+  for (const prompt of chat.run.pending.values()) {
+    const card = document.createElement('div');
+    card.className = 'control';
+    card.dataset.promptKind = prompt.kind;
+    const error = document.createElement('p');
+    error.setAttribute('role', 'alert');
+    error.textContent = prompt.error || '';
+    if (prompt.kind === 'clarification') {
+      const heading = document.createElement('strong');
+      heading.textContent = 'Mercury needs an answer';
+      const question = document.createElement('p');
+      question.textContent = prompt.question || '';
+      const label = document.createElement('label');
+      label.textContent = 'Answer';
+      const input = document.createElement('textarea');
+      input.rows = 2;
+      input.value = prompt.answer || '';
+      input.disabled = !!prompt.sending;
+      input.oninput = () => { prompt.answer = input.value; };
+      const submit = action('Answer', () => answerClarification(chat, prompt, input));
+      submit.disabled = !!prompt.sending;
+      card.append(heading, question, label, input, submit, error);
+    } else {
+      const heading = document.createElement('strong');
+      heading.textContent = 'Approval needed · ' + (prompt.tool_name || 'tool');
+      const command = document.createElement('pre');
+      command.textContent = prompt.command || '';
+      const description = document.createElement('p');
+      description.textContent = prompt.description || 'Approve this tool call once?';
+      const approve = action('Approve once', () => settleApproval(chat, prompt, 'once'));
+      const deny = action('Deny', () => settleApproval(chat, prompt, 'deny'));
+      approve.disabled = deny.disabled = !!prompt.sending;
+      card.append(heading, command, description, approve, ' ', deny, error);
+    }
+    panel.append(card);
+  }
+}
+async function control(path, body, profile) {
+  const response = await fetch(base + 'api/sessions' + withProfile(path, profile), {
+    method:'POST', mode:'same-origin', cache:'no-store',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+    signal:AbortSignal.timeout(30000)
+  });
+  if (!response.ok) throw Object.assign(Error('control'), {status:response.status});
+  return response.json();
+}
+async function settleApproval(chat, prompt, choice) {
+  if (!chat.run || prompt.sending) return;
+  prompt.sending = true;
+  prompt.error = '';
+  display();
+  try {
+    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
+      '/approvals/' + encodeURIComponent(promptId(prompt));
+    await control(path, {choice, execution_generation:prompt.execution_generation}, chat.profile);
+    chat.run?.pending.delete(prompt.id);
+    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
+  } catch (error) {
+    if (error.status === 401) {
+      reset();
+      clearRoutine();
+      el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+    } else {
+      prompt.error = error.status === 403 ? 'This account cannot answer this approval.'
+        : 'Approval was not accepted. Try again.';
+    }
+  } finally {
+    prompt.sending = false;
+    display();
+  }
+}
+async function answerClarification(chat, prompt, input) {
+  if (!chat.run || prompt.sending) return;
+  const answer = (input?.value || prompt.answer || '').trim();
+  if (!answer) {
+    prompt.error = 'Enter an answer first.';
+    display();
+    return;
+  }
+  prompt.sending = true;
+  prompt.error = '';
+  display();
+  try {
+    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
+      '/clarifications/' + encodeURIComponent(promptId(prompt));
+    await control(path, {answer, execution_generation:prompt.execution_generation}, chat.profile);
+    chat.run?.pending.delete(prompt.id);
+    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
+  } catch (error) {
+    if (error.status === 401) {
+      reset();
+      clearRoutine();
+      el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+    } else {
+      prompt.error = error.status === 403 ? 'This account cannot answer this question.'
+        : 'Answer was not accepted. Try again.';
+    }
+  } finally {
+    prompt.sending = false;
+    display();
+  }
+}
 el('compose').onsubmit = async event => {
   event.preventDefault();
   const chat = selected?.state;
-  if (!canSend || !chat || chat.sending || chat.run || !chat.text.trim()) return;
-  if (chat.retry?.text !== chat.text) chat.retry = {text:chat.text, submission_id:crypto.randomUUID()};
-  const current = () => drafts.get(chat.id) === chat;
+  if (!canSend || !profilesReady || !chat || chat.sending || chat.run || (!chat.text.trim() && !(chat.attachments || []).length)) return;
+  const profile = chat.profile, generation = revision;
+  const current = () => drafts.get(draftKey(profile, chat.id)) === chat && generation === revision;
   chat.sending = true;
   chat.notice = 'Sending…';
   display();
   try {
-    const path = '/' + encodeURIComponent(chat.id) + '/runs';
-    const receipt = await read(path, current, post(chat.retry));
+    try {
+      await stageAttachments(chat, profile, current);
+    } catch (error) {
+      if (current()) chat.notice = error.status === 403
+        ? 'Attaching files is unavailable for this conversation.'
+        : 'Could not attach the file. Keep it selected and try again.';
+      return;
+    }
+    if (!current()) return;
+    const signature = draftSignature(chat);
+    if (chat.retry?.signature !== signature) chat.retry = {signature, text:chat.text, submission_id:crypto.randomUUID()};
+    const route = '/' + encodeURIComponent(chat.id) + '/runs';
+    const attachments = (chat.attachments || []).map(item => ({path:item.path}));
+    const receipt = await read(withProfile(route, profile), current, post({
+      text:chat.retry.text, submission_id:chat.retry.submission_id,
+      ...(attachments.length ? {attachments} : {})
+    }));
     if (!current()) return;
     if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
     chat.uncertain = false;
-    chat.preview = chat.text;
-    chat.run = {id:receipt.admission_id, path:path + '/' + encodeURIComponent(receipt.admission_id),
-      parts:[{role:'user', text:chat.text}]};
+    const label = [chat.text, ...(chat.attachments || []).map(item => item.name)].filter(Boolean).join('\n');
+    chat.preview = label;
+    chat.run = {id:receipt.admission_id, profile, path:route + '/' + encodeURIComponent(receipt.admission_id),
+      parts:[{role:'user', text:label}], pending:new Map()};
     chat.retry = null;
     chat.text = '';
+    chat.attachments = [];
     if (['terminal','unknown','parked'].includes(receipt.status)) finish(chat, receipt, receipt.outcome || receipt.status);
     else watch(chat);
   } catch (error) {
@@ -187,6 +544,7 @@ el('compose').onsubmit = async event => {
       : 'Send unconfirmed. Retry unchanged text to check the same submission.';
   } finally {
     chat.sending = false;
+    if (!current()) chat.notice = '';
     display();
   }
 };
@@ -200,7 +558,7 @@ function finish(chat, receipt, status) {
   chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
   if (chat.uncertain) chat.preview = 'Unconfirmed copy\n' + run.parts.map(part => part.text).join('\n\n');
   if (selected?.state === chat) {
-    selected = {id:chat.id, button:selected.button, state:chat, replace:true};
+    selected = {id:chat.id, button:selected.button, state:chat, profile:chat.profile, replace:true};
     cursor = null;
     el('earlier').hidden = true;
     display();
@@ -209,15 +567,16 @@ function finish(chat, receipt, status) {
 }
 function watch(chat) {
   const run = chat.run;
-  const current = () => drafts.get(chat.id) === chat && chat.run === run;
+  const routeProfile = () => run.profile ?? chat.profile ?? '';
+  const current = () => drafts.get(draftKey(routeProfile(), chat.id)) === chat && chat.run === run;
   function preview() {
     chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
     if (selected?.state === chat) display();
   }
   chat.notice = 'Waiting for Mercury…';
   preview();
-  const url = base + 'api/sessions' + run.path + '/events';
-  const stream = run.stream = new EventSource(url + (run.cursor ? '?cursor=' + encodeURIComponent(run.cursor) : ''));
+  const url = base + 'api/sessions' + withProfile(run.path + '/events', routeProfile());
+  const stream = run.stream = new EventSource(url + (run.cursor ? (url.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(run.cursor) : ''));
   const receive = event => {
     if (!current() || run.stream !== stream) return;
     const data = JSON.parse(event.data);
@@ -243,16 +602,40 @@ function watch(chat) {
           run.parts = data.messages.filter(m => ['user','assistant','tool'].includes(m.role))
             .map(m => ({role:m.role, id:m.tool_call_id, text:m.text ?? m.content}));
         }
-        if (data.pending_controls?.length) chat.notice = 'Waiting for input in Desktop.';
+        if (Array.isArray(data.pending_controls)) {
+          run.pending = new Map();
+          for (const prompt of data.pending_controls) {
+            rememberPrompt(run, prompt, prompt?.kind === 'clarification' ? 'clarification' : 'approval');
+          }
+        }
+        chat.notice = pendingNotice(run) || 'Working…';
         break;
       case 'approval.request':
-      case 'clarify.request': chat.notice = 'Waiting for input in Desktop.'; break;
+        rememberPrompt(run, data.payload, 'approval');
+        chat.notice = pendingNotice(run) || chat.notice;
+        break;
+      case 'clarify.request':
+        rememberPrompt(run, data.payload, 'clarification');
+        chat.notice = pendingNotice(run) || chat.notice;
+        break;
+      case 'approval.settled':
+      case 'clarify.settled': {
+        const id = data.payload?.request_id || data.payload?.prompt_id;
+        if (id) run.pending.delete(id);
+        chat.notice = pendingNotice(run) || 'Working…';
+        break;
+      }
+      case 'approval.cancelled':
+        for (const id of data.payload?.request_ids || []) run.pending.delete(id);
+        chat.notice = pendingNotice(run) || 'Working…';
+        break;
       default: return finish(chat, data.receipt, data.status);
     }
     preview();
   };
   for (const type of ['message.delta','message.correction','tool.started','tool.completed','run.snapshot',
-      'approval.request','clarify.request','run.completed','run.failed','run.interrupted','run.cancelled','run.parked']) {
+      'approval.request','approval.settled','approval.cancelled','clarify.request','clarify.settled',
+      'run.completed','run.failed','run.interrupted','run.cancelled','run.parked']) {
     stream.addEventListener(type, receive);
   }
   function reconnect() {
@@ -265,7 +648,7 @@ function watch(chat) {
     setTimeout(async () => {
       if (!current()) return;
       try {
-        const data = await read(run.path, current, {signal:AbortSignal.timeout(15000)});
+        const data = await read(withProfile(run.path, routeProfile()), current, {signal:AbortSignal.timeout(15000)});
         if (!current()) return;
         const receipt = data.receipt;
         if (['terminal','parked','unknown'].includes(receipt.status)) {
@@ -302,8 +685,9 @@ async function read(path, current, options = {}) {
   return response.json();
 }
 function select(button, id) {
+  if (!profilesReady) return;
   if (selected) selected.button.removeAttribute('aria-current');
-  selected = {button, id};
+  selected = {button, id, profile:activeProfile};
   button.setAttribute('aria-current', 'true');
   cursor = null;
   el('earlier').hidden = true;
@@ -325,18 +709,21 @@ function addChat(chat, first = false) {
 }
 async function list() {
   const generation = revision;
-  if (offset === 0 && el('inbox').open) refreshInbox();
+  const profile = activeProfile;
+  if (offset === 0 && el('inbox').open && !inboxPending) refreshInbox();
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
-    const data = await read('?order=recent&limit=25&offset=' + offset, () => revision === generation);
+    const data = await read(withProfile('?order=recent&limit=25&offset=' + offset, profile), () => revision === generation);
     if (revision !== generation) return;
     for (const chat of data.sessions) addChat(chat);
     offset += data.sessions.length;
     el('more').hidden = !data.sessions.length || offset >= data.total;
     el('notice').textContent = known.size ? '' : 'No conversations yet.';
-  } catch {
-    if (generation === revision) el('notice').textContent = 'Could not load conversations. Try Refresh.';
+  } catch (error) {
+    if (generation === revision) el('notice').textContent = error.status === 403 && activeProfile
+      ? 'This profile is unavailable. Choose another profile.'
+      : 'Could not load conversations. Try Refresh.';
   } finally {
     if (generation === revision) el('more').disabled = false;
   }
@@ -345,8 +732,7 @@ async function historyPage() {
   const owner = selected;
   if (!owner || owner.loading) return;
   if (!owner.state) {
-    if (!drafts.has(owner.id)) drafts.set(owner.id, {id:owner.id, text:''});
-    owner.state = drafts.get(owner.id);
+    owner.state = chatDraft(owner.profile, owner.id);
     display();
   }
   owner.loading = true;
@@ -355,7 +741,7 @@ async function historyPage() {
   el('earlier').setAttribute('aria-disabled', 'true');
   el('status').textContent = 'Loading messages…';
   try {
-    const data = await read('/' + encodeURIComponent(owner.id) + '/messages?' + query, () => selected === owner);
+    const data = await read(withProfile('/' + encodeURIComponent(owner.id) + '/messages?' + query, owner.profile), () => selected === owner);
     if (selected !== owner) return;
     if (data.session_id !== owner.id) throw Error();
     const page = document.createDocumentFragment();
@@ -384,9 +770,11 @@ async function historyPage() {
     if (!cursor && document.activeElement === el('earlier')) el('title').focus();
     el('earlier').hidden = !cursor;
     el('status').textContent = el('messages').childElementCount ? '' : 'No messages yet.';
-  } catch {
+  } catch (error) {
     if (selected === owner) {
-      el('status').textContent = 'Could not load messages. Select the conversation again to retry.';
+      el('status').textContent = error.status === 403 && activeProfile
+        ? 'This profile is unavailable. Choose another profile.'
+        : 'Could not load messages. Select the conversation again to retry.';
       el('earlier').hidden = !cursor;
     }
   } finally {
@@ -466,9 +854,10 @@ routineForm.onsubmit = async event => {
     save.disabled = false;
   }
 };
-let inboxRevision = 0, activeResult, visible = 50;
+let inboxRevision = 0, activeResult, visible = 50, inboxPending = false;
 function clearInbox() {
   ++inboxRevision;
+  inboxPending = false;
   activeResult = null;
   visible = 50;
   el('results').replaceChildren();
@@ -519,12 +908,6 @@ async function inboxRead(method, params, version) {
     return inboxRequest(method, params, version);
   }
 }
-function action(label, click) {
-  const button = document.createElement('button');
-  button.textContent = label;
-  button.onclick = click;
-  return button;
-}
 function showResult(item) {
   const panel = el('result');
   panel.replaceChildren();
@@ -565,6 +948,7 @@ function showResult(item) {
 }
 async function refreshInbox(mark, more = false) {
   const version = ++inboxRevision;
+  inboxPending = true;
   const notice = el('inbox-notice');
   notice.textContent = 'Loading Inbox…';
   const wanted = more ? visible + 50 : visible;
@@ -601,18 +985,24 @@ async function refreshInbox(mark, more = false) {
     if (mark) el('result').querySelector('h2')?.focus();
   } catch {
     if (version === inboxRevision) notice.textContent = 'Inbox unavailable. Try Refresh Inbox.';
+  } finally {
+    if (version === inboxRevision) inboxPending = false;
   }
 }
-el('inbox').ontoggle = () => { if (el('inbox').open) refreshInbox(); };
+el('inbox').ontoggle = () => { if (el('inbox').open && !inboxPending) refreshInbox(); };
 el('refresh-inbox').onclick = () => refreshInbox();
 el('older-results').onclick = () => refreshInbox(null, true);
+el('logout').onsubmit = () => { reset(); clearRoutine(); };
 
+async function loadWorkspace() {
+  loadIdentity();
+  if (await loadProfiles()) list();
+}
 el('more').onclick = list;
-el('refresh').onclick = () => { resetList(); loadIdentity(); list(); };
+el('refresh').onclick = () => { resetList(); loadWorkspace(); };
 el('earlier').onclick = historyPage;
 window.addEventListener('pagehide', reset);
-window.addEventListener('pageshow', event => { if (event.persisted) { loadIdentity(); list(); } });
-loadIdentity();
-list();
+window.addEventListener('pageshow', event => { if (event.persisted) loadWorkspace(); });
+loadWorkspace();
 </script>
 </html>
