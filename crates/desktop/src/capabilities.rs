@@ -936,7 +936,7 @@ fn ago(seconds: i64) -> String {
 /// hidden from Market discovery, while the Installed only view keeps its controls and updates.
 /// Removing the plugin makes it discoverable again.
 fn market_row_shown(plugin: &Plugin, installed: bool, installed_only: bool) -> bool {
-    installed_only || !installed || !plugin.default
+    if installed_only { installed } else { !installed || !plugin.default }
 }
 
 fn plugins(app: &Mercury) -> Element<'_, Message> {
@@ -948,14 +948,17 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     let stock = mercury_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
     let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
-    let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
+    // Hiding the last default in a category removes that option. Use the
+    // visible selection for both the picker and the grid until it returns.
+    let selected = options.iter().find(|f| f.value == state.plugin_category)
+        .or_else(|| options.first()).cloned();
+    let category = selected.as_ref().and_then(|facet| facet.value.as_deref());
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| shown(plugin)
-        && state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
-        && (!state.plugins_installed_only || installed(&plugin.name).is_some())
+        && category.is_none_or(|c| plugin.category == c)
         && terms.iter().all(|t| plugin.name.to_lowercase().contains(t) || plugin.description.to_lowercase().contains(t))).collect();
     let show_reliquary = stock
-        && state.plugin_category.as_deref().is_none_or(|category| category == "Memory")
+        && category.is_none_or(|category| category == "Memory")
         && terms.iter().all(|term| "reliquary stock memory plugin".contains(term));
     let mut col = column![
         search_bar(tr("Search plugins…"), &state.search, p, pick_list(options, selected, |f| pressed(Action::PluginCategory(f))).text_size(12).padding([4, 8]).into()),
@@ -1233,16 +1236,19 @@ mod catalog_tests {
     fn an_installed_catalog_default_leaves_the_market_but_keeps_its_installed_controls() {
         let mut weather = row("weather", 'a', "Weather");
         weather.default = true;
+        weather.category = "Forecast".into();
         let other = row("other", 'b', "Other");
         assert!(market_row_shown(&weather, false, false), "an uninstalled default stays discoverable");
         assert!(!market_row_shown(&weather, true, false), "an installed default leaves the market");
         assert!(market_row_shown(&weather, true, true), "the installed view keeps it");
+        assert!(!market_row_shown(&other, false, true), "installed counts exclude uninstalled rows");
         assert!(market_row_shown(&other, true, false), "an installed ordinary plugin keeps its market card");
 
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = Mercury::new();
             app.capabilities.limit = PAGE;
             app.capabilities.plugin_catalog = vec![weather.clone(), other];
+            app.capabilities.plugin_category = Some(weather.category.clone());
             app.capabilities.plugins_installed = vec![mercury_engine::plugins::Installed {
                 name: "weather".into(), title: "Weather".into(), sha: 'a'.to_string().repeat(40), enabled: true, ..Default::default()
             }];
@@ -1253,6 +1259,7 @@ mod catalog_tests {
             let _ = update(&mut app, Action::PluginsInstalledOnly(true));
             let installed = crate::interaction_tests::element_texts(plugins(&app));
             assert!(installed.iter().any(|line| line == "weather title"), "{installed:?}");
+            assert!(!installed.iter().any(|line| line == "other title"), "{installed:?}");
             assert!(installed.iter().any(|line| line == "Remove"), "{installed:?}");
 
             app.capabilities.plugins_installed.clear();

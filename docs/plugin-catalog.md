@@ -42,6 +42,8 @@ The plugin page hides an installed catalog default from its Market grid, as the 
 does, while the **Installed only** view keeps its toggle, remove control and update badge; removing
 the plugin makes its card discoverable again. The gateway's `plugins.manage` hub rows carry the same
 flag as `catalog_default`, false for an installed plugin whose name is not a default catalog entry.
+Category counts follow the current view. If hiding a default removes the selected category,
+the Market shows **All categories** until that category is available again or you pick another one.
 
 The published catalog's `removed` list becomes the profile's withdrawal list. A withdrawal is
 reported for an installed plugin and is never applied to a plugin that is not installed; an installed
