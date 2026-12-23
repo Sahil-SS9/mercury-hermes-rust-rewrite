@@ -842,23 +842,31 @@ impl Store {
         })
     }
 
-    pub fn uncertain_deliveries(&self, connection: &str) -> Result<Vec<UncertainDelivery>> {
+    pub(super) fn uncertain_attempts(
+        &self,
+        connection: &str,
+        after: Option<(i64, u32)>,
+        limit: usize,
+    ) -> Result<Vec<(i64, UncertainDelivery)>> {
         let db = crate::lock(&self.0);
+        // Page by the durable outbox position, never an offset into a set
+        // which shrinks as the adapter settles earlier attempts.
         let mut query = db.prepare(
-            "SELECT d.id,p.ordinal,p.attempt,p.body FROM messaging_deliveries d
+            "SELECT d.position,d.id,p.ordinal,p.attempt,p.body FROM messaging_deliveries d
              JOIN messaging_parts p ON p.delivery = d.id
-             WHERE d.connection = ?1 AND p.stage = 'uncertain' ORDER BY d.position LIMIT 200",
+             WHERE d.connection = ?1 AND p.stage = 'uncertain'
+               AND (?2 IS NULL OR (d.position,p.ordinal) > (?2,?3))
+             ORDER BY d.position,p.ordinal LIMIT ?4",
         )?;
-        Ok(query
-            .query_map([connection], |row| {
-                Ok(UncertainDelivery {
-                    delivery_id: row.get(0)?,
-                    part: row.get(1)?,
-                    attempt: row.get(2)?,
-                    room: decode::<DeliveryPart>(row, 3)?.room,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let params = params![connection, after.map(|v| v.0), after.map(|v| v.1), i64::try_from(limit)?];
+        Ok(query.query_map(params, |row| {
+            Ok((row.get(0)?, UncertainDelivery {
+                delivery_id: row.get(1)?,
+                part: row.get(2)?,
+                attempt: row.get(3)?,
+                room: decode::<DeliveryPart>(row, 4)?.room,
+            }))
+        })?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn recover_sends(&self, connection: &str) -> Result<()> {
