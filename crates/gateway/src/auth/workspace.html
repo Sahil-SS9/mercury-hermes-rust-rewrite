@@ -567,15 +567,15 @@ function finish(chat, receipt, status) {
 }
 function watch(chat) {
   const run = chat.run;
-  const profile = run.profile || chat.profile;
-  const current = () => drafts.get(draftKey(profile, chat.id)) === chat && chat.run === run;
+  const routeProfile = () => run.profile ?? chat.profile ?? '';
+  const current = () => drafts.get(draftKey(routeProfile(), chat.id)) === chat && chat.run === run;
   function preview() {
     chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
     if (selected?.state === chat) display();
   }
   chat.notice = 'Waiting for Mercury…';
   preview();
-  const url = base + 'api/sessions' + withProfile(run.path + '/events', profile);
+  const url = base + 'api/sessions' + withProfile(run.path + '/events', routeProfile());
   const stream = run.stream = new EventSource(url + (run.cursor ? (url.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(run.cursor) : ''));
   const receive = event => {
     if (!current() || run.stream !== stream) return;
@@ -648,7 +648,7 @@ function watch(chat) {
     setTimeout(async () => {
       if (!current()) return;
       try {
-        const data = await read(withProfile(run.path, profile), current, {signal:AbortSignal.timeout(15000)});
+        const data = await read(withProfile(run.path, routeProfile()), current, {signal:AbortSignal.timeout(15000)});
         if (!current()) return;
         const receipt = data.receipt;
         if (['terminal','parked','unknown'].includes(receipt.status)) {

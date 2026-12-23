@@ -3,13 +3,16 @@ mod browser;
 
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{OriginalUri, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
+    convert::Infallible,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -461,6 +464,12 @@ struct RegressionStore {
     member: bool,
     profiles_unavailable: bool,
     profiles_unavailable_responses: usize,
+    active_runs: bool,
+    drop_streams: bool,
+    history_queries: Vec<String>,
+    event_connections: usize,
+    event_queries: Vec<String>,
+    event_cursors: Vec<String>,
     completion_order: Vec<&'static str>,
 }
 
@@ -617,7 +626,12 @@ async fn regression_sessions(State(state): State<Regression>, uri: OriginalUri) 
     Json(json!({"sessions":[{"id":"shared-chat","title":"Shared chat"}],"total":1}))
 }
 
-async fn regression_history(Path(id): Path<String>) -> Json<Value> {
+async fn regression_history(
+    State(state): State<Regression>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+) -> Json<Value> {
+    state.lock().unwrap().history_queries.push(query_param(&uri, "profile"));
     Json(json!({"session_id":id,"messages":[],"pagination":{"has_more":false}}))
 }
 
@@ -627,7 +641,7 @@ async fn regression_submit(
     Json(body): Json<Value>,
 ) -> Response {
     let profile = query_param(&uri, "profile");
-    let (count, fail) = {
+    let (count, fail, active) = {
         let mut store = state.lock().unwrap();
         store.submissions.push(Submitted {
             profile,
@@ -635,10 +649,22 @@ async fn regression_submit(
         });
         let count = store.submissions.len();
         let fail = store.fail_submissions.contains(&count);
-        (count, fail)
+        let active = store.active_runs;
+        (count, fail, active)
     };
     if fail {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if active {
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ref":{"session_id":"shared-chat"},
+                "admission_id":format!("started-{count}"),
+                "status":"started"
+            })),
+        )
+            .into_response();
     }
     (
         StatusCode::ACCEPTED,
@@ -653,9 +679,83 @@ async fn regression_submit(
         .into_response()
 }
 
-async fn regression_run(Path((id, admission)): Path<(String, String)>) -> Json<Value> {
+async fn regression_run(
+    State(state): State<Regression>,
+    Path((id, admission)): Path<(String, String)>,
+) -> Json<Value> {
+    if state.lock().unwrap().active_runs {
+        return Json(json!({"receipt":{"status":"started","ref":{"session_id":id},
+            "admission_id":admission}}));
+    }
     Json(json!({"receipt":{"status":"terminal","outcome":"complete","ref":{"session_id":id},
         "admission_id":admission,"result":{"text":"accepted"}}}))
+}
+
+async fn regression_events(
+    State(state): State<Regression>,
+    Path((_id, _admission)): Path<(String, String)>,
+    uri: OriginalUri,
+) -> Response {
+    let profile = query_param(&uri, "profile");
+    let cursor = query_param(&uri, "cursor");
+    let drop_streams = {
+        let mut store = state.lock().unwrap();
+        store.event_connections += 1;
+        store.event_queries.push(profile);
+        store.event_cursors.push(cursor.clone());
+        store.drop_streams
+    };
+    let first = r#"id: delta-1
+event: message.delta
+data: {"delta":"first"}
+
+"#;
+    let second = r#"id: delta-2
+event: message.delta
+data: {"delta":" second"}
+
+"#;
+    let finished = r#"id: done
+event: run.completed
+data: {"type":"run.completed","status":"completed","receipt":{"status":"terminal","outcome":"complete","ref":{"session_id":"shared-chat"},"admission_id":"started-1","result":{"text":"watched"}}}
+
+"#;
+    if cursor == "delta-1" {
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("{second}{finished}"),
+        )
+            .into_response();
+    }
+    if drop_streams {
+        return ([(header::CONTENT_TYPE, "text/event-stream")], first).into_response();
+    }
+    let head = stream::once(async move { Ok::<_, Infallible>(Bytes::copy_from_slice(first.as_bytes())) });
+    let wait = state.clone();
+    let next = stream::once(async move {
+        for _ in 0..1000 {
+            if wait
+                .lock()
+                .unwrap()
+                .history_queries
+                .iter()
+                .any(|profile| profile == "alpha")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, Infallible>(Bytes::copy_from_slice(second.as_bytes()))
+    });
+    let done = stream::once(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Ok::<_, Infallible>(Bytes::copy_from_slice(finished.as_bytes()))
+    });
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(head.chain(next).chain(done)),
+    )
+        .into_response()
 }
 
 fn regression_routes(state: Regression) -> Router {
@@ -669,6 +769,7 @@ fn regression_routes(state: Regression) -> Router {
         .route("/api/sessions/{id}/messages", get(regression_history))
         .route("/api/sessions/{id}/runs", post(regression_submit))
         .route("/api/sessions/{id}/runs/{admission}", get(regression_run))
+        .route("/api/sessions/{id}/runs/{admission}/events", get(regression_events))
         .with_state(state)
 }
 
@@ -1120,4 +1221,105 @@ async fn browser_workspace_recovers_fallback_draft_and_retry_id_after_profile_50
     let second_id = store.submissions[1].body["submission_id"].as_str().unwrap();
     assert!(!first_id.is_empty());
     assert_eq!(first_id, second_id);
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_applies_events_after_fallback_profile_recovery() {
+    let state = Regression::default();
+    {
+        let mut store = state.lock().unwrap();
+        store.profiles_unavailable_responses = 1;
+        store.active_runs = true;
+    }
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('fallback list', () => profilesReady && activeProfile === '' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('fallback loaded', () => selected?.state && !selected.loading);
+      if (selected.state.profile !== '') throw Error('fallback turn not under provisional profile');
+      type('active draft');
+      el('send').click();
+      await wait('first delta', () => el('live').textContent.includes('first'));
+      if (selected.state.run?.profile !== '') throw Error('fallback run profile changed too early');
+      el('refresh').click();
+      await wait('profiles recovered', () => profilesReady && profiles.length === 2 && activeProfile === 'alpha' && known.has('shared-chat'));
+      el('profile').value = 'beta';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('beta list', () => activeProfile === 'beta' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('beta loaded', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== '' || el('live').textContent !== '' || el('receipt').textContent !== '') throw Error('active run leaked to beta');
+      el('profile').value = 'alpha';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('alpha list', () => activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha loaded', () => selected?.state && !selected.loading);
+      if (selected.state.profile !== 'alpha') throw Error('active run profile not adopted');
+      await wait('second delta', () => el('live').textContent.includes('first second'));
+      await wait('terminal applied', () => el('receipt').textContent.includes('started-1') && selected.state.run === null);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "");
+    assert_eq!(store.submissions[0].body["text"], "active draft");
+    assert_eq!(store.event_connections, 1);
+    assert!(store.event_queries.iter().all(|profile| profile.is_empty()));
+    assert!(store.history_queries.iter().any(|profile| profile == "beta"));
+    assert!(store.history_queries.iter().any(|profile| profile == "alpha"));
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_reconnects_active_run_after_fallback_profile_recovery() {
+    let state = Regression::default();
+    {
+        let mut store = state.lock().unwrap();
+        store.profiles_unavailable_responses = 1;
+        store.active_runs = true;
+        store.drop_streams = true;
+    }
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('fallback list', () => profilesReady && activeProfile === '' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('fallback loaded', () => selected?.state && !selected.loading);
+      type('reconnect draft');
+      el('send').click();
+      await wait('first delta', () => el('live').textContent.includes('first'));
+      el('refresh').click();
+      await wait('profiles recovered', () => profilesReady && profiles.length === 2 && activeProfile === 'alpha' && known.has('shared-chat'));
+      el('profile').value = 'beta';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('beta list', () => activeProfile === 'beta' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('beta loaded', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== '' || el('live').textContent !== '' || el('receipt').textContent !== '') throw Error('active run leaked to beta');
+      el('profile').value = 'alpha';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('alpha list', () => activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha loaded', () => selected?.state && !selected.loading);
+      if (selected.state.profile !== 'alpha') throw Error('active run profile not adopted');
+      await wait('reconnected terminal', () => el('receipt').textContent.includes('started-1') && selected.state.run === null);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "");
+    assert_eq!(store.submissions[0].body["text"], "reconnect draft");
+    assert_eq!(store.event_connections, 2);
+    assert_eq!(store.event_queries, vec![String::new(), "alpha".to_owned()]);
+    assert_eq!(store.event_cursors, vec![String::new(), "delta-1".to_owned()]);
+    assert!(store.history_queries.iter().any(|profile| profile == "beta"));
+    assert!(store.history_queries.iter().any(|profile| profile == "alpha"));
 }
