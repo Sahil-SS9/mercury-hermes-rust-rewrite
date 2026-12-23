@@ -677,6 +677,25 @@ mod tests {
             "Request in excess of 1MB", false), Some(16_384), "just below 70% headroom");
         assert_eq!(compute_payload_image_target_bytes(&[300_000, 300_000], safe_body + 600_000,
             "Request in excess of 1MB", false), Some(133_693), "at 70% headroom");
+        // Non-image bytes exactly at the limit with images exactly at the 70% safe-body threshold.
+        assert_eq!(compute_payload_image_target_bytes(&[safe_body], limit + safe_body,
+            "Request in excess of 1MB", false), Some(131_072),
+            "image bytes exactly at the 70% safe-body threshold");
+        // 1 MiB cap and eight equal 128 KiB images with no other bytes: 734,003 / 8 = 91,750.
+        assert_eq!(compute_payload_image_target_bytes(&[131_072; 8], 8 * 131_072,
+            "Request in excess of 1MB", false), Some(91_750),
+            "the per-image division is not a remainder");
+        // 1 KiB and 1 MiB images with one byte of headroom under the 1 MiB cap. The small image
+        // leaves its unused share to the large image, and the 128 KiB floor is multiplied by
+        // the image count.
+        assert_eq!(compute_payload_image_target_bytes(&[1_024, 1_048_576], limit - 1 + 1_024 + 1_048_576,
+            "Request in excess of 1MB", false), Some(261_120),
+            "the floor is multiplied by the image count before the large image takes the remainder");
+        // Aggressive path: 1 MiB cap, 896 KiB non-image, two 96 KiB images.
+        // ((128 KiB * 60 / 100) / 2) = 39,321 bytes per image.
+        assert_eq!(compute_payload_image_target_bytes(&[98_304, 98_304], 896 * 1024 + 2 * 98_304,
+            "Request in excess of 1MB", true), Some(39_321),
+            "the aggressive target divides by the image count");
         // Aggressive mode's per-image floor is 16 KiB.
         let diff_for_floor = 27_308;
         let non_image = limit - diff_for_floor;
@@ -914,6 +933,24 @@ mod tests {
         assert_eq!(dimensions(&first), (320, 240));
         let (width, height) = dimensions(&best);
         assert!(width < 320 && height < 240, "the winning candidate was produced after a downscale");
+    }
+
+    #[test]
+    fn jpeg_scale_cap_uses_ninety_percent_for_the_next_dimensions() {
+        use image::{codecs::jpeg::JpegEncoder, imageops, imageops::FilterType};
+        let image = image::load_from_memory(&noise_png(320, 240, 73)).unwrap();
+        let first = encode_within(image.clone(), usize::MAX);
+        let target = first.len() - 1;
+        let best = encode_within(image.clone(), target);
+        let resized = imageops::resize(&image.to_rgb8(), 288, 216, FilterType::Triangle);
+        let mut encoded = Vec::new();
+        JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY).encode_image(&resized).unwrap();
+        let expected = format!("{JPEG_PREFIX}{}", STANDARD.encode(&encoded));
+        assert_eq!(best, expected,
+            "a target just below the first encode uses the 0.9 scale cap for the next dimensions");
+        let (_, data) = data_url_parts(&best).unwrap();
+        let decoded = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (288, 216));
     }
 
     #[test]

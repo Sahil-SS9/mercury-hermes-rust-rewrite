@@ -16,12 +16,22 @@ use mercury_engine::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tempfile::tempdir;
 
 const RECORDED_413: &str = "Error code: 413 - {'status': 413, 'message': \"Request in excess of 10MB. That's too big.\"}";
 const FIXTURE_REQUEST_LIMIT: usize = 8;
+const TURN_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn finish_turn(turn: impl Future<Output = anyhow::Result<()>>) {
+    tokio::time::timeout(TURN_TIMEOUT, turn)
+        .await
+        .expect("the recovery loop terminates")
+        .expect("the turn succeeds");
+}
 
 type Seen = Arc<Mutex<Vec<(usize, Value)>>>;
 
@@ -187,10 +197,10 @@ async fn a_recorded_413_shrinks_two_large_pngs_without_touching_history_or_windo
     let stored_before = store_bytes(&dir);
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config.clone(), "look at the details on the water in these".into(),
         vec![first_attachment.clone(), second_attachment.clone()], tx, CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 2, "one rejected request, one shrunken retry");
@@ -252,9 +262,9 @@ async fn a_byte_cap_that_persists_is_bounded_and_keeps_the_failed_draft() {
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     let prompt = "compare these two screenshots";
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config.clone(), prompt.into(), vec![first.clone(), second.clone()], tx, CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     let failed = session.history().turns.last().unwrap();
     let Status::Failed(reason) = &failed.status else { panic!("expected a failed turn, got {:?}", failed.status) };
     assert!(reason.contains("too large for the provider"), "{reason}");
@@ -262,6 +272,7 @@ async fn a_byte_cap_that_persists_is_bounded_and_keeps_the_failed_draft() {
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 3,
         "two bounded image shrink retries and then one no-op compaction retry, got {} (limit {FIXTURE_REQUEST_LIMIT})", requests.len());
+    assert!(requests.len() <= FIXTURE_REQUEST_LIMIT, "the recovery loop stays under its request bound");
     assert!(requests[1].0 < requests[0].0, "the shrunken retry is smaller");
     let after_images = assistant_images(&requests[1].1);
     assert_eq!(after_images.len(), 2);
@@ -301,7 +312,7 @@ async fn a_single_huge_text_turn_over_the_declared_cap_fails_fast_without_compac
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     let huge = "P".repeat(1_500_000);
-    session.turn(config.clone(), huge.clone(), tx, CancellationToken::new()).await.unwrap();
+    finish_turn(session.turn(config.clone(), huge.clone(), tx, CancellationToken::new())).await;
     let failed = session.history().turns.last().unwrap();
     let Status::Failed(reason) = &failed.status else { panic!("expected a failed turn, got {:?}", failed.status) };
     assert!(reason.contains("message alone exceeds the provider's request size limit"), "{reason}");
@@ -346,7 +357,7 @@ async fn an_ordinary_token_limit_still_compacts_and_lowers_the_learned_window() 
     let dir = profile.path().join("chat");
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn(config.clone(), "Continue".into(), tx, CancellationToken::new()).await.unwrap();
+    finish_turn(session.turn(config.clone(), "Continue".into(), tx, CancellationToken::new())).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 2, "one compaction retry");
@@ -382,7 +393,7 @@ async fn a_tool_call_delta_before_a_413_is_committed_and_is_not_replayed() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn(config, "read the notes".into(), tx, CancellationToken::new()).await.unwrap();
+    finish_turn(session.turn(config, "read the notes".into(), tx, CancellationToken::new())).await;
     let failed = session.history().turns.last().unwrap();
     assert!(matches!(failed.status, Status::Failed(_)), "expected a failed turn, got {:?}", failed.status);
     assert_eq!(failed.prompt, "read the notes");
@@ -409,9 +420,9 @@ async fn a_localized_413_with_fullwidth_digits_shrinks_without_panicking() {
     let second = Attachment::capture_bytes(&dir, "second.png".into(), &noisy_png(800, 600, 83)).unwrap();
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config, "看看这两张图片".into(), vec![first, second], tx, CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(requests.len(), 2, "one rejected request, one shrunken retry");
@@ -487,9 +498,9 @@ async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_res
     let second = Attachment::capture_bytes(&dir, "second.png".into(), &second_bytes).unwrap();
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config, "inspect these screenshots".into(), vec![first, second], tx, CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     let primary: Vec<&Value> = requests.iter()
@@ -540,16 +551,16 @@ async fn a_later_turn_reuses_cached_shrinks_so_the_original_pngs_stay_out_of_the
     let attachments: Vec<Attachment> = (0..4).map(|index| {
         Attachment::capture_bytes(&dir, format!("shot{index}.png"), &noisy_png(400, 300, 60 + index)).unwrap()
     }).collect();
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config.clone(), "first look".into(), attachments.clone(), tx.clone(), CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     assert_eq!(session.history().turns[0].status, Status::Complete);
     let after_first = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(after_first.len(), 2);
     let first_images: Vec<String> = assistant_images(&after_first[1].1).into_iter().map(str::to_owned).collect();
     assert_eq!(first_images.len(), 4);
     assert!(first_images.iter().all(|url| url.starts_with("data:image/jpeg;base64,")));
-    session.turn(config.clone(), "what changed?".into(), tx, CancellationToken::new()).await.unwrap();
+    finish_turn(session.turn(config.clone(), "what changed?".into(), tx, CancellationToken::new())).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let all = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(all.len(), 1, "the follow-up reused the cached shrunk images with no new 413");
@@ -580,9 +591,9 @@ async fn a_hybrid_turn_shrinks_images_then_compacts_history_and_succeeds() {
     let stored_before = store_bytes(&dir);
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
-    session.turn_with_attachments(
+    finish_turn(session.turn_with_attachments(
         config.clone(), "inspect this screenshot".into(), vec![shot.clone()], tx, CancellationToken::new(),
-    ).await.unwrap();
+    )).await;
     assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
     let requests = std::mem::take(&mut *seen.lock().unwrap());
     let dropped: Vec<usize> = requests.iter().filter(|(length, _)| *length > cap).map(|(length, _)| *length).collect();
