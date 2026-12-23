@@ -247,7 +247,11 @@ With the catalogue's **Plan mode** plugin enabled, new chats start with Plan Mod
 
 ### Catalog plugin provenance
 
-Mercury records each catalog plugin's HTTPS repository, pinned commit, package subdirectory, and checkout fingerprint. For Python plugins it also records the requirements and the selected wheel installation's fingerprint. The profile owns the admission policy at `plugins/policy.json`. A profile without this file has no dependency approvals or revocations.
+Mercury records each catalog plugin's HTTPS repository, pinned commit, package subdirectory, and checkout fingerprint. For Python plugins it also records the requirements and the selected wheel installation's fingerprint. The profile owns the admission policy at `plugins/policy.json`. A profile without this file has no dependency approvals, standing tool approvals or revocations.
+
+In **Smart** approval mode, a profile owner can allow specific tools from a reviewed local stdio or embedded Python plugin to run without prompting each time. In `plugins/policy.json`, add a `tool_approvals` array. For each entry, copy the exact `name`, `revision` and complete `provenance` object from the reviewed plugin in `plugins/installed.json`. Add a `tools` array of exposed names such as `["mcp_whiteboard__list", "mcp_whiteboard__read"]`. Preserve the other policy entries. Every call to a listed tool can run with arbitrary arguments, so review its effects first. Wildcards are invalid.
+
+Remove the entry to restore normal review. Mercury checks the grant again after refreshing the tool list. A change of revision or provenance requires a new grant. Manual mode and a plugin's explicit requests for confirmation still prompt. This setting has no effect on HTTP connectors, client-supplied tools, generated resource and prompt methods, or native tools. A tool approval cannot enable a plugin, install dependencies or override revocation.
 
 To approve Python dependencies, add a `dependency_approvals` entry for the reviewed plugin name, repository, commit, subdirectory, and exact requirement list from the package manifest. Use an empty `subdir` for a package at the repository root. A dependency approval covers the declared requirements at that pin. The wheel installer resolves them and Mercury fingerprints the resulting generation.
 

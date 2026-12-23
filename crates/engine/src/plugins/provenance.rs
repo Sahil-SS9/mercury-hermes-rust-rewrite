@@ -1,6 +1,6 @@
 //! Local, profile-owned plugin provenance and admission policy.
 //!
-//! `plugins/policy.json` contains `dependency_approvals` and `revocations` arrays.
+//! `plugins/policy.json` holds dependency approvals, local tool approvals and revocations.
 //! Approvals bind name, source and the exact ordered requirements. Revocations are
 //! `{ "kind": "plugin", "name": ... }` or `{ "kind": "source",
 //! "repository": ..., "commit": ... }`; an omitted commit revokes the source.
@@ -282,6 +282,42 @@ pub struct DependencyApproval {
     pub source: PluginSource,
     pub requirements: Vec<String>,
 }
+
+/// A profile owner's standing consent for specific tools in one reviewed installation.
+/// A dependency approval or a plugin-provided hint cannot grant this consent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolApproval {
+    pub name: String,
+    pub revision: u64,
+    pub provenance: PluginProvenance,
+    pub tools: Vec<String>,
+}
+
+impl ToolApproval {
+    fn covers(&self, installed: &Installed, tool: &str) -> bool {
+        self.name == installed.name
+            && self.revision == installed.revision
+            && Some(&self.provenance) == installed.provenance.as_ref()
+            && self.tools.iter().any(|name| name == tool)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(super::valid_name(&self.name), "Invalid plugin name in tool approval");
+        self.provenance.source.validate()?;
+        ensure!(!self.tools.is_empty(), "A tool approval needs at least one tool");
+        for tool in &self.tools {
+            ensure!(
+                tool.starts_with("mcp_")
+                    && tool.len() <= 64
+                    && tool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "Use the exact exposed plugin tool name in a tool approval"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Revocation {
@@ -299,6 +335,8 @@ pub enum Revocation {
 pub struct PluginPolicy {
     #[serde(default)]
     pub dependency_approvals: Vec<DependencyApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_approvals: Vec<ToolApproval>,
     #[serde(default)]
     pub revocations: Vec<Revocation>,
 }
@@ -322,6 +360,9 @@ impl PluginPolicy {
             approval.source.repository = repository(&approval.source.repository)?;
             approval.source.commit = commit(&approval.source.commit)?;
             approval.source.subdir = subdir(&approval.source.subdir)?;
+        }
+        for approval in &policy.tool_approvals {
+            approval.validate()?;
         }
         for revocation in &mut policy.revocations {
             match revocation {
@@ -383,8 +424,14 @@ impl PluginPolicy {
 }
 pub fn write_policy(root: &Path, policy: &PluginPolicy) -> Result<()> {
     let policy = policy.normalized()?;
+    // The installation lock lives in this directory, including on the
+    // first policy write. Never recreate a missing profile.
+    if let Err(error) = fs::create_dir(root.join("plugins"))
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
+    }
     let _lock = wait_for_installation(root)?;
-    fs::create_dir_all(root.join("plugins"))?;
     let mut file = tempfile::NamedTempFile::new_in(root.join("plugins"))?;
     serde_json::to_writer_pretty(&mut file, &policy)?;
     file.flush()?;
@@ -548,6 +595,14 @@ impl PluginAdmission {
     }
     pub(crate) fn check(&self) -> Result<()> {
         self.current(true, true).map(|_| ())
+    }
+    pub(crate) fn approves_tool(&self, profile: &Path, tool: &str) -> bool {
+        if self.root != profile {
+            return false;
+        }
+        PluginPolicy::read(profile).is_ok_and(|policy| {
+            policy.tool_approvals.iter().any(|approval| approval.covers(&self.plugin, tool))
+        })
     }
     pub(super) fn check_configured(&self) -> Result<()> {
         self.current(false, true).map(|_| ())
