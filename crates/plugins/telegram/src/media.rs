@@ -262,11 +262,12 @@ async fn hydrate(
     let InboundBody::Message(mut message) = item.event.body else {
         return Err(GatewayError::Invalid);
     };
-    ingress
-        .authorize_preparation(id.clone(), token.clone())
-        .await?;
     let album = {
         let _serial = connection.intake.lock().await;
+        // The preparation may have been cancelled while this batch was admitted.
+        ingress
+            .authorize_preparation(id.clone(), token.clone())
+            .await?;
         close_album(ingress, &id)?
     };
     let Some(album) = album else { return Ok(()) };

@@ -33,6 +33,7 @@ pub(super) struct BotApi {
     secret: String,
     next_message: i64,
     pub(super) poll_conflict: bool,
+    pub(super) member_delay: Option<Duration>,
     pub(super) lose_send: Option<i64>,
     pub(super) reject_rich: Option<(usize, &'static str)>,
     pub(super) files: BTreeMap<String, Vec<u8>>,
@@ -166,6 +167,14 @@ async fn bot_api(
     Path((_bot, method)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if method == "getChatMember" {
+        let delay = api.lock().unwrap().member_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+            api.lock().unwrap().calls.push((method, body.clone()));
+            return answer(json!({"user":{"id":body["user_id"]},"status":"member"}));
+        }
+    }
     let mut api = api.lock().unwrap();
     api.calls.push((method.clone(), body.clone()));
     match method.as_str() {

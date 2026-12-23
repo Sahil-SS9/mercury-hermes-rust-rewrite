@@ -677,15 +677,22 @@ async fn a_typed_group_reply_to_a_voice_note_stays_text_in_its_topic() {
 
 #[tokio::test]
 async fn stop_cancels_the_unbound_album_once_and_only_in_the_original_topic() {
-    stop_before_binding(false).await;
+    stop_before_binding(false, None).await;
 }
 
 #[tokio::test]
 async fn a_bare_operator_stop_cancels_addressed_media_in_a_forum_topic() {
-    stop_before_binding(true).await;
+    stop_before_binding(true, None).await;
 }
 
-async fn stop_before_binding(forum: bool) {
+#[tokio::test]
+async fn a_slow_poll_batch_applies_stop_before_fetching_the_old_album() {
+    // Simulate a slow membership lookup beyond the album window, then a
+    // second lookup while a competing media worker could fetch the old file.
+    stop_before_binding(false, Some(std::time::Duration::from_secs(1))).await;
+}
+
+async fn stop_before_binding(forum: bool, member_delay: Option<std::time::Duration>) {
     let (_root, model, fixture, gateway) = opening().await;
     let mut settings = fixture.settings(false);
     settings["access"]["operators"] = json!(["42"]);
@@ -707,10 +714,21 @@ async fn stop_before_binding(forum: bool) {
     }
     let mut stop = if forum { forum_message(152, 7, "/stop") } else { message(152, 42, "/stop") };
     stop["message"]["message_thread_id"] = json!(7);
-    fixture.queue(vec![album(150, 7, "old"), album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
+    let mut batch = vec![album(148, 7, "old")];
+    if let Some(delay) = member_delay {
+        settings["access"]["operator_roles"] = json!(["telegram-admin:-100123"]);
+        fixture.api.lock().unwrap().member_delay = Some(delay);
+        // Messages in another room are unaddressed, but still require a role check.
+        batch.extend([forum_message(149, 9, "first"), forum_message(150, 9, "second")]);
+    }
+    batch.extend([album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
+    fixture.queue(batch);
     fixture.queue(vec![stop]);
     fixture.create(&gateway, settings).await;
     wait_for_sent_replies(&gateway, 2).await;
+    if member_delay.is_some() {
+        assert_eq!(fixture.requests("getChatMember").len(), 2);
+    }
     let mut files: Vec<_> = fixture.requests("getFile").into_iter().map(|req| req["file_id"].clone()).collect();
     files.sort_by_key(|value| value.to_string());
     assert_eq!(files, [json!("new"), json!("other")]);
