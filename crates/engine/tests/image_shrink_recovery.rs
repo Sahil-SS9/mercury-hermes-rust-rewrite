@@ -1,5 +1,6 @@
 //! Byte-cap recovery shrinks inline images before compaction, keeps the stored transcript and
 //! learned window, and fails a single oversized turn without resetting the session.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -46,6 +47,29 @@ fn noisy_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     PngEncoder::new_with_quality(&mut bytes, CompressionType::Uncompressed, FilterType::NoFilter)
         .write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8).unwrap();
+    bytes
+}
+
+fn colliding_png(alpha: u8) -> Vec<u8> {
+    use image::{
+        ExtendedColorType, ImageEncoder, Rgba, RgbaImage,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+    let mut state = 6364136223846793005u64;
+    let mut rgba = RgbaImage::new(512, 512);
+    for pixel in rgba.pixels_mut() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let value = (state >> 24) as u8;
+        *pixel = Rgba([value, value.wrapping_add(37), value.wrapping_mul(3), 255]);
+    }
+    for y in 0..512 {
+        for x in 0..256 {
+            rgba.get_pixel_mut(x, y).0[3] = alpha;
+        }
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Uncompressed, FilterType::NoFilter)
+        .write_image(rgba.as_raw(), 512, 512, ExtendedColorType::Rgba8).unwrap();
     bytes
 }
 
@@ -444,8 +468,13 @@ async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_res
     let seeded = seeded_history(&big_prompt);
     create_conversation(&dir, &seeded).unwrap();
     let config = config(format!("http://{address}/v1"), "gemini-body-cap");
-    let first = Attachment::capture_bytes(&dir, "first.png".into(), &noisy_png(800, 600, 91)).unwrap();
-    let second = Attachment::capture_bytes(&dir, "second.png".into(), &noisy_png(800, 600, 93)).unwrap();
+    let first_bytes = colliding_png(64);
+    let second_bytes = colliding_png(192);
+    assert_ne!(first_bytes, second_bytes, "the originals differ in alpha");
+    let first_url = format!("data:image/png;base64,{}", STANDARD.encode(&first_bytes));
+    let second_url = format!("data:image/png;base64,{}", STANDARD.encode(&second_bytes));
+    let first = Attachment::capture_bytes(&dir, "first.png".into(), &first_bytes).unwrap();
+    let second = Attachment::capture_bytes(&dir, "second.png".into(), &second_bytes).unwrap();
     let mut session = Session::open_channel(&dir, profile.path()).unwrap();
     let (tx, _rx) = async_channel::unbounded();
     session.turn_with_attachments(
@@ -462,15 +491,22 @@ async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_res
         .map(|(_, request)| request)
         .collect();
     assert!(primary.len() >= 2, "primary tried shrinking images before compaction: {}", primary.len());
-    let originals = assistant_images(primary[0]);
-    assert_eq!(originals.len(), 2);
-    assert!(originals.iter().all(|url| url.starts_with("data:image/png;base64,")));
-    assert!(primary.iter().any(|request|
-        assistant_images(request).iter().all(|url| url.starts_with("data:image/jpeg;base64,"))),
-        "primary shrunk the images before its cap was exhausted");
+    let originals = vec![first_url.as_str(), second_url.as_str()];
+    assert_eq!(assistant_images(primary[0]), originals, "primary's first request starts from the originals");
+    let shrunk = primary.iter()
+        .map(|request| assistant_images(request))
+        .find(|images| images.iter().all(|url| url.starts_with("data:image/jpeg;base64,")))
+        .expect("primary shrunk the images before its cap was exhausted");
+    assert_eq!(shrunk.len(), 2);
+    assert_eq!(shrunk[0], shrunk[1], "distinct alpha-only originals produce the same JPEG");
     assert_eq!(secondary.len(), 2, "the fallback route gets its own shrink retry, got {}", secondary.len());
     assert!(has_summary(secondary[0]), "compaction done for primary is kept for the fallback");
     assert_eq!(assistant_images(secondary[0]), originals, "the fallback's first request carries the original images");
+    let restored_bytes: Vec<Vec<u8>> = assistant_images(secondary[0]).iter()
+        .map(|url| STANDARD.decode(url.split_once(',').expect("data URL").1).expect("base64 image"))
+        .collect();
+    assert_eq!(restored_bytes, vec![first_bytes, second_bytes],
+        "each fallback position keeps its exact original bytes");
     assert!(has_summary(secondary[1]));
     assert!(assistant_images(secondary[1]).iter().all(|url| url.starts_with("data:image/jpeg;base64,")),
         "the fallback's own 413 retry shrinks its images");

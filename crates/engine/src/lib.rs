@@ -749,6 +749,70 @@ impl Session {
         Ok(())
     }
 
+    /// Handle an uncommitted size refusal (byte cap or token overflow). Returns true when the
+    /// request should be resent after shrinking images or compacting.
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_size_refusal(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        messages: &mut Vec<Value>,
+        advertised: &[Value],
+        continuation_route: Option<&str>,
+        events: &Sender<Event>,
+        request_size: usize,
+        reply: &Result<provider::ProviderOutput>,
+        streamed: bool,
+        shrink_attempts: &mut u8,
+        retried: &mut bool,
+        restricted: bool,
+    ) -> Result<bool> {
+        if streamed { return Ok(false); }
+        let Err(error) = reply else { return Ok(false); };
+        if provider::is_byte_cap(error) == Some(true) {
+            let mut candidate = messages.clone();
+            self.image_shrinks.apply(&mut candidate, provider);
+            match context::image_shrink::body_cap_step(
+                &mut self.image_shrinks, &mut candidate, provider, error, shrink_attempts,
+            ) {
+                context::image_shrink::BodyCapStep::Retry => {
+                    hosted_effects::check()?;
+                    return Ok(true);
+                }
+                context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
+                    return Err(anyhow::anyhow!(context::image_shrink::single_turn_too_large_message(error)));
+                }
+                context::image_shrink::BodyCapStep::Compact => {}
+            }
+            if !*retried {
+                *retried = true;
+                // The body is larger in bytes than the provider takes. Fit this request and send it again.
+                hosted_effects::check()?;
+                let budget = context::overflow_budget(provider, request_size, error);
+                let before = context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
+                self.fit_model_messages(
+                    index, provider, messages, advertised, budget, continuation_route, events, restricted,
+                ).await?;
+                let after = context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
+                if context::image_shrink::compaction_reduced(before, after, error) {
+                    return Ok(true);
+                }
+            }
+            return Err(anyhow::anyhow!(context::image_shrink::request_too_large_message(error)));
+        }
+        if !*retried && context::is_overflow(error) {
+            *retried = true;
+            // The window is smaller than it was thought to be. Fit this request and send it again.
+            hosted_effects::check()?;
+            let budget = context::overflow_budget(provider, request_size, error);
+            self.fit_model_messages(
+                index, provider, messages, advertised, budget, continuation_route, events, restricted,
+            ).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn run_model(
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
@@ -1060,16 +1124,13 @@ impl Session {
             }
             let mut retried = false;
             let mut shrink_attempts = 0u8;
-            let mut shrink_restore: Vec<(String, String)> = Vec::new();
             let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
-                context::image_shrink::record_restore_plan(
-                    &mut shrink_restore, self.image_shrinks.apply_recorded(&mut messages, &provider),
-                );
                 let mut request = messages.clone();
+                self.image_shrinks.apply(&mut request, &provider);
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
                 let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
                 if let Some(host) = &snapshot.host_system {
@@ -1236,44 +1297,11 @@ impl Session {
                         _ => {}
                     }
                 }
-                if !streamed && let Err(error) = &reply && provider::is_byte_cap(error) == Some(true) {
-                    match context::image_shrink::body_cap_step(&mut self.image_shrinks, &mut messages, &provider, error, &mut shrink_attempts) {
-                        context::image_shrink::BodyCapStep::Retry(replacements) => {
-                            context::image_shrink::record_restore_plan(&mut shrink_restore, replacements);
-                            hosted_effects::check()?;
-                            continue;
-                        }
-                        context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
-                            return Err(anyhow::anyhow!(context::image_shrink::single_turn_too_large_message(error)));
-                        }
-                        context::image_shrink::BodyCapStep::Compact => {}
-                    }
-                    if !retried {
-                        retried = true;
-                        // The body is larger in bytes than the provider takes. Fit this request and send it again.
-                        hosted_effects::check()?;
-                        let budget = context::overflow_budget(&provider, request_size, error);
-                        let before = context::image_shrink::wire_bytes(&mut messages, &self.image_shrinks, &provider);
-                        self.fit_model_messages(
-                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
-                        ).await?;
-                        let after = context::image_shrink::wire_bytes(&mut messages, &self.image_shrinks, &provider);
-                        if context::image_shrink::compaction_reduced(before, after, error) { continue; }
-                    }
-                    return Err(anyhow::anyhow!(context::image_shrink::request_too_large_message(error)));
-                }
-                if !streamed && !retried {
-                    if let Err(error) = &reply && context::is_overflow(error) {
-                        retried = true;
-                        // The window is smaller than it was thought to be, or the body is larger
-                        // in bytes than the provider takes. Fit this request and send it again.
-                        hosted_effects::check()?;
-                        let budget = context::overflow_budget(&provider, request_size, error);
-                        self.fit_model_messages(
-                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
-                        ).await?;
-                        continue;
-                    }
+                if self.recover_size_refusal(
+                    index, &provider, &mut messages, advertised, continuation_route.as_deref(),
+                    events, request_size, &reply, streamed, &mut shrink_attempts, &mut retried, controls.restricted,
+                ).await? {
+                    continue;
                 }
                 match reply {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
@@ -1308,8 +1336,6 @@ impl Session {
                             }
                             provider = next;
                             continuation_route = route;
-                            context::image_shrink::restore_images(&mut messages, &shrink_restore);
-                            shrink_restore.clear();
                             shrink_attempts = 0;
                             break;
                         }
