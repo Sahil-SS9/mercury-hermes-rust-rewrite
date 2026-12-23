@@ -10,7 +10,7 @@ use mercury_engine::{
     memory_capture::{CaptureBinding, CaptureReceipt, CapturedEchoKind, PendingMemoryCapture},
     native_ego::{EgoAccess, count_context},
     native_memory::MemoryQuery,
-    settings::ProfileSettings,
+    settings::{MemoryProvider, ProfileSettings},
 };
 use mercury_library::{
     Project, SessionSource, SessionSummary,
@@ -136,6 +136,7 @@ pub(super) struct EmbeddedMemory {
     retention_phy: Option<OwnerId>,
     projects: BTreeMap<String, OwnerId>,
     shared_phy_setting: Option<PathBuf>,
+    provider_revision: u64,
     shared_project_settings: BTreeMap<String, PathBuf>,
     pub(super) instances: BTreeMap<OwnerId, Instance>,
     historical_projects: BTreeMap<String, OwnerId>,
@@ -378,6 +379,7 @@ impl EmbeddedMemory {
             retention_phy: writable_phy.then_some(phy),
             projects,
             shared_phy_setting: settings.memory_shared_phylactery,
+            provider_revision: settings.memory_provider_revision,
             shared_project_settings: settings.memory_shared_project_rels,
             instances,
             historical_projects,
@@ -509,17 +511,17 @@ impl EmbeddedMemory {
             .map_or(RelDependencyScope::PrimaryOnly, RelDependencyScope::Project)
     }
 
-    /// Fence outstanding private access when the profile changes its active PHY.
+    /// An in-flight read can outlive the gateway's last mount check.
     pub(super) fn check_active_phy_scope(&self) -> Result<()> {
-        if self
-            .recall_online
-            .load(std::sync::atomic::Ordering::Acquire)
-            && self.active_phy_unchanged()?
-        {
+        self.check_recall_scope(&ProfileSettings::load(&self.home)?)
+    }
+
+    pub(super) fn check_recall_scope(&self, settings: &ProfileSettings) -> Result<()> {
+        if self.scope_unchanged(settings)? {
             return Ok(());
         }
         self.invalidate_recall();
-        anyhow::bail!("active private Memory owner changed")
+        anyhow::bail!("Active memory provider or owner scope changed")
     }
 
     fn invalidate_recall(&self) {
@@ -528,7 +530,18 @@ impl EmbeddedMemory {
         self.recall.invalidate();
     }
 
-    fn active_phy_unchanged(&self) -> Result<bool> {
+    fn scope_unchanged(&self, settings: &ProfileSettings) -> Result<bool> {
+        // The topology is updated on remount. Revocations are effective as
+        // soon as the profile settings change, including an off/on cycle.
+        if !self.recall_online.load(std::sync::atomic::Ordering::Acquire)
+            || settings.memory_provider.resolve(true) != MemoryProvider::Reliquary
+            || settings.memory_provider_revision != self.provider_revision
+            || settings.memory_persistent_agent && !self.persistent_agent
+            || settings.memory_shared_phylactery != self.shared_phy_setting
+            || settings.memory_shared_project_rels != self.shared_project_settings
+        {
+            return Ok(false);
+        }
         let active = Topology::read(&self.directory)?;
         Ok(active.profile_id == self.profile_id
             && active.principal_id == self.principal_id
@@ -921,13 +934,7 @@ impl MemoryStore for EmbeddedMemory {
         let ego = settings.memory_ego_enabled;
         let phy_perception = settings.memory_phy_perception_enabled
             && general_decision_route(&self.home)?.is_some();
-        Ok(!self.active_phy_unchanged()?
-            || settings.memory_persistent_agent && !self.persistent_agent
-            || settings.memory_shared_phylactery != self.shared_phy_setting
-            || settings.memory_shared_project_rels != self.shared_project_settings
-            || !self
-                .recall_online
-                .load(std::sync::atomic::Ordering::Acquire)
+        Ok(!self.scope_unchanged(&settings)?
             || ego != self.ego_authority.is_some()
             || ego && !self.ego_online.load(std::sync::atomic::Ordering::Acquire)
             || phy_perception != self.phy_perception_authority.is_some())
