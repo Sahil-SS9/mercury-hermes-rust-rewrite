@@ -355,3 +355,130 @@ fn an_unreadable_mercury_file_stops_the_import_and_stays_as_it_was() {
     assert!(format!("{:#}", result.unwrap_err()).contains("SOUL.md"));
     assert_eq!(fs::read_to_string(&soul).unwrap(), "Mine.\n");
 }
+
+#[test]
+fn conflicting_enabled_folders_never_compete_for_one_managed_identity() {
+    let fixture = profile();
+    let skills = fixture.root.join("skills");
+    let make = |path: &str, text: &str| write(&skills.join(path).join("SKILL.md"), text);
+    make("ops/deploy-check", SKILL);
+    let other = SKILL.replace("Run the checks", "Verify the release");
+    make("dev/deploy-check", &other);
+    make("qa/deploy-check", SKILL);
+    make(
+        "docs/write-notes",
+        &SKILL.replace("deploy-check", "write-notes"),
+    );
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let conflicts = preview
+        .items
+        .iter()
+        .filter(|item| item.label.ends_with("/deploy-check"))
+        .collect::<Vec<_>>();
+    assert_eq!(conflicts.len(), 3);
+    for item in conflicts {
+        assert_eq!(item.disposition, Disposition::Skip);
+        assert!(item.destination.is_none());
+        assert!(item.reason.contains("managed skill deploy-check"));
+        assert!(item.reason.contains("disable"));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::open(directory.path().join("mercury")).unwrap();
+    let report = library
+        .import_upstream_profile(&fixture.root, &preview)
+        .unwrap();
+    assert_eq!(report.reviews.len(), 1);
+    assert_eq!(report.reviews[0].0.label, "docs/write-notes");
+    let store = Store::new(library.root());
+    assert_eq!(store.reviews().unwrap().len(), 1);
+    assert!(store.list(false).unwrap().is_empty());
+
+    write(
+        &fixture.root.join("config.yaml"),
+        "skills:\n  disabled: [qa/deploy-check]\n",
+    );
+    let pair = preview_upstream_profile(&fixture.root).unwrap();
+    for label in ["ops/deploy-check", "dev/deploy-check"] {
+        let item = pair.items.iter().find(|item| item.label == label).unwrap();
+        assert_eq!(item.disposition, Disposition::Skip);
+        assert!(item.reason.contains("managed skill deploy-check"));
+    }
+    assert_eq!(import(&library, &fixture.root).reviews.len(), 1);
+
+    // Once a single enabled copy remains, only that folder can reach review.
+    write(
+        &fixture.root.join("config.yaml"),
+        "skills:\n  disabled: [ops/deploy-check, qa/deploy-check]\n",
+    );
+    assert!(
+        library
+            .import_upstream_profile(&fixture.root, &preview)
+            .is_err()
+    );
+    let retry = import(&library, &fixture.root);
+    let reviews = retry
+        .reviews
+        .iter()
+        .filter(|(item, _)| item.label.ends_with("/deploy-check"))
+        .collect::<Vec<_>>();
+    assert_eq!(reviews.len(), 1);
+    let (item, staged) = reviews[0];
+    assert_eq!(item.label, "dev/deploy-check");
+    assert_eq!(item.origin, "upstream:skill:skills/dev/deploy-check");
+    assert!(store.list(false).unwrap().is_empty());
+    let reviewer = Store::new(library.root());
+    let detail = reviewer.review(&staged.id).unwrap();
+    assert_eq!(detail.origin, Some(ProposalOrigin::ProfileImport));
+    reviewer
+        .resolve(&detail.id, &detail.revision, true)
+        .unwrap();
+    assert!(store.resolve(&detail.id, &detail.revision, false).is_err());
+    let saved = Store::new(library.root())
+        .read_snapshot("deploy-check")
+        .unwrap();
+    assert_eq!(saved.skill.origin, "profile_import");
+    assert_eq!(saved.files["SKILL.md"], other);
+    assert_eq!(
+        fs::read_to_string(skills.join("ops/deploy-check/SKILL.md")).unwrap(),
+        SKILL
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_reference_stops_only_its_guide_before_review() {
+    use std::os::unix::fs::symlink;
+    let fixture = profile();
+    let guide = fixture.root.join("skills/ops/deploy-check");
+    write(&guide.join("SKILL.md"), SKILL);
+    let reference = guide.join("references/steps.md");
+    let original = fixture.root.join("reference-source.md");
+    write(&original, "This reference stays at its source.\n");
+    fs::create_dir_all(reference.parent().unwrap()).unwrap();
+    symlink(&original, &reference).unwrap();
+    write(
+        &fixture.root.join("skills/ok/SKILL.md"),
+        &SKILL.replace("deploy-check", "ok"),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::open(directory.path().join("mercury")).unwrap();
+    let report = import(&library, &fixture.root);
+    assert_eq!(report.reviews.len(), 1);
+    assert_eq!(report.reviews[0].0.label, "ok");
+    let failed = report
+        .pending
+        .iter()
+        .find(|item| item.label == "ops/deploy-check")
+        .unwrap();
+    assert!(failed.reason.contains("linked"), "{}", failed.reason);
+    assert_eq!(fs::read_link(&reference).unwrap(), original);
+    assert!(Store::new(library.root()).list(false).unwrap().is_empty());
+    let linked = fixture.root.join("linked-guide");
+    symlink(&guide, &linked).unwrap();
+    assert!(
+        skill_files(&linked)
+            .unwrap_err()
+            .to_string()
+            .contains("regular folder")
+    );
+}
