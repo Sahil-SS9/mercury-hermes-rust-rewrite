@@ -192,6 +192,16 @@ async fn observer_follows_only_its_live_turn_then_projects_the_stored_result() {
     assert_eq!(update["delta"], "界🎈ans");
     assert_eq!(update["segment_ends"], json!([3, 7]));
     assert_eq!(update["gap"], false);
+    // A missing prefix of this very run still requires the committed
+    // result. A new observer must not present a suffix as the full reply.
+    let mut late = Ticket::new(
+        shared.clone(), caller.clone(), session.clone(), id.clone(), "turn-a".into(), Mode::Response,
+    );
+    lock(&session.view).evicted_through = 1;
+    let gap = late.next_snapshot().await.unwrap();
+    assert_eq!(gap["gap"], true);
+    assert_eq!(gap["delta"], "");
+    drop(late);
     shared.emit(&session, "message.delta", json!({"text":"wer"}));
     assert_eq!(ticket.next_snapshot().await.unwrap()["delta"], "wer");
     {
@@ -226,6 +236,7 @@ async fn observer_follows_only_its_live_turn_then_projects_the_stored_result() {
     shared.emit(&session, "message.complete", json!({}));
     let settled = ticket.wait().await.unwrap();
     assert_eq!(settled["status"], "completed");
+    assert_eq!(settled["gap"], false);
     assert_eq!(settled["text"], "answer");
     assert_eq!(settled["delta"], "");
     assert_eq!(
@@ -322,4 +333,114 @@ async fn retried_modes_check_identity_before_admission_and_observe_a_single_rece
     lock(&session.view).authority.receipts.clear();
     drop((session, ticket, service));
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn keyed_chat_recovers_the_pre_upgrade_producer_after_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(move ||async move {
+        observed.fetch_add(1,Ordering::Relaxed);
+        let reply=json!({"choices":[{"index":0,"delta":{"content":"original reply"},"finish_reason":"stop"}]});
+        ([("content-type","text/event-stream")],format!("data: {reply}\n\ndata: [DONE]\n\n"))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let start = || {
+        Gateway::start(GatewayConfig::new(
+            home.path(),
+            Config {
+                base_url: base_url.clone(),
+                model: "fixture".into(),
+                api_key: "fixture".into(),
+                ..Default::default()
+            },
+        ))
+    };
+    // Publish with the previous adapter's real background entry point and key format.
+    let gateway = start().await.unwrap();
+    let (id, admission) = {
+        let shared = &gateway.shared;
+        let id = Service(shared.clone())
+            .open_chat("inbound-chat:idem:old-key", None)
+            .unwrap();
+        let session = continued_session(shared, &id).await.unwrap();
+        let receipt = shared
+            .submit_background_attachments(
+                session.clone(),
+                "prompt".into(),
+                vec![],
+                "inbound:idem:old-key".into(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let admission = receipt["admission_id"].as_str().unwrap().to_owned();
+        let mut ticket = Ticket::new(
+            shared.clone(),
+            owner(shared),
+            session,
+            id.clone(),
+            admission.clone(),
+            Mode::Chat,
+        );
+        assert_eq!(ticket.wait().await.unwrap()["text"], "original reply");
+        (id, admission)
+    };
+    gateway.shutdown().await.unwrap();
+    let gateway = start().await.unwrap();
+    let service = Service(gateway.shared.clone());
+    let input = |text: &str| Submission {
+        prompt: text.to_owned(),
+        images: vec![],
+        history: vec![],
+        key: Some("old-key".into()),
+        session: None,
+        requested_model: None,
+    };
+    let mut replay = service
+        .begin(owner(&gateway.shared), Mode::Chat, input("prompt"))
+        .await
+        .unwrap();
+    assert_eq!(replay.session_id(), id);
+    assert_eq!(replay.admission_id(), admission);
+    assert_eq!(replay.wait().await.unwrap()["text"], "original reply");
+    let changed = service
+        .begin(owner(&gateway.shared), Mode::Chat, input("changed"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(changed.status, StatusCode::CONFLICT);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let session = continued_session(&gateway.shared, &id).await.unwrap();
+    let original = lock(&session.view).authority.receipts[0].clone();
+    for update in 0..4 {
+        let mut foreign = original.clone();
+        match update {
+            0 => foreign.actor = Some(EffectActor::producer("channel")),
+            1 => {
+                let mut saved = serde_json::to_value(&foreign).unwrap();
+                saved["internal_background"] = json!(false);
+                foreign = serde_json::from_value(saved).unwrap();
+            }
+            2 => foreign.model_route_pinned = Some(true),
+            _ => foreign.actor = Some(EffectActor::operator(Some("other-account".into()))),
+        }
+        lock(&session.view).authority.receipts[0] = foreign;
+        let failure = service.begin(owner(&gateway.shared), Mode::Chat, input("prompt"))
+            .await.err().unwrap();
+        assert_eq!(failure.status, StatusCode::CONFLICT);
+    }
+    lock(&session.view).authority.receipts[0] = original;
+    drop(session);
+    drop((replay, service));
+    gateway.shutdown().await.unwrap();
+    server.abort();
 }

@@ -47,6 +47,19 @@ fn session_workspace(cwd: Option<&Path>, dir: &Path) -> bool {
 }
 
 impl Receipt {
+    pub(super) fn is_inbound_submission(&self) -> bool {
+        matches!(self.input_id.as_deref().and_then(|id| id.split_once(':')),
+            Some(("inbound" | "inbound-response" | "inbound-background", _)))
+    }
+
+    // Earlier Chat Completions used an unattended, unpinned delegated
+    // producer in an adapter-owned session. Only its keyed requests qualify.
+    fn legacy_inbound_chat(&self) -> bool {
+        self.internal_background && self.unattended && self.model_route_pinned == Some(false)
+            && self.submitter.is_none() && self.group.is_none() && self.channel.is_none()
+            && self.input_id.as_deref().is_some_and(|id| id.starts_with("inbound:idem:"))
+    }
+
     /// The identity an effect of this turn is performed under.
     pub(super) fn effect_identity(&self, profile: &str, sid: &str) -> EffectIdentity {
         EffectIdentity {
@@ -120,6 +133,10 @@ impl Receipt {
         // somebody else's key. Pre-identity receipts are recoverable by the
         // profile owner or by the authenticated producer on its original route.
         let same_actor = match &self.actor {
+            Some(EffectActor::Producer { class }) if class == "delegated"
+                && matches!(candidate.actor, Some(EffectActor::Operator { account: None }))
+                && matches!(origin, AdmissionOrigin::Background { inbound: true, .. })
+                => self.legacy_inbound_chat(),
             // Pre-upgrade member RPCs carried a producer actor plus a verified submitter.
             Some(EffectActor::Producer { class }) if class == "delegated"
                 && !self.internal_background && self.submitter.is_some()
@@ -667,6 +684,7 @@ enum AdmissionOrigin<'a> {
         expected_route_generation: Option<u64>,
     },
     Background {
+        inbound: bool,
         unattended: bool,
         scheduled_route: Option<&'a provider_catalog::Selection>,
         submitter: Option<Submitter>,
@@ -1486,6 +1504,7 @@ impl Shared {
         view.started = Some(now());
         view.cancel = Some(cancel);
         view.current_admission = Some(receipt.id.clone());
+        view.admission_cursor = view.sequence;
         view.turn_approval_mode = None;
         view.corrections = Some(async_channel::bounded(16));
         view.correction_receipts.clear();

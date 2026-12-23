@@ -1333,6 +1333,8 @@ struct View {
     started: Option<f64>,
     cancel: Option<CancellationToken>,
     current_admission: Option<String>,
+    /// Last sequence belonging to the session before this admission started.
+    admission_cursor: u64,
     // Current idle queue blocker, scoped to this live view and never persisted.
     queued_claim_failure: Option<Value>,
     turn_approval_mode: Option<String>,
@@ -1843,6 +1845,7 @@ impl Shared {
                 started: None,
                 cancel: None,
                 current_admission: None,
+                admission_cursor: 0,
                 queued_claim_failure: None,
                 turn_approval_mode: None,
                 corrections: None,

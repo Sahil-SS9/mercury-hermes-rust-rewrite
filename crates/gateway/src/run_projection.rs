@@ -479,14 +479,7 @@ pub(crate) mod inbound {
     pub(crate) type RequestLocks = Arc<[Mutex<()>; 32]>;
 
     pub(crate) fn user_request(receipt: &Receipt) -> bool {
-        matches!(receipt.actor, Some(EffectActor::Operator { .. }))
-            && matches!(
-                receipt
-                    .input_id
-                    .as_deref()
-                    .and_then(|id| id.split_once(':')),
-                Some(("inbound" | "inbound-response" | "inbound-background", _))
-            )
+        matches!(receipt.actor, Some(EffectActor::Operator { .. })) && receipt.is_inbound_submission()
     }
 
     #[derive(Clone)]
@@ -711,11 +704,24 @@ pub(crate) mod inbound {
                 .ok_or_else(unavailable)?;
             let status = status(receipt);
             let settled = !matches!(status, "queued" | "in_progress");
-            let gap = view.replay_requires_snapshot(self.sequence, self.epoch.as_deref());
             let active = view.running && view.current_admission.as_deref() == Some(&receipt.id);
+            // A queued request has no deltas yet. On activation, only events
+            // after its own claim can be missing. Never skip an eviction
+            // inside that range, even for a newly reconnected observer.
+            // A first lookup of a settled receipt is entirely backed by
+            // stored messages. There is no live prefix to recover.
+            let cursor = if status == "queued" || (settled && self.epoch.is_none()) {
+                view.sequence
+            } else if active {
+                self.sequence.max(view.admission_cursor)
+            } else {
+                self.sequence
+            };
+            let epoch = self.epoch.get_or_insert_with(|| view.replay_epoch.clone());
+            let gap = view.replay_requires_snapshot(cursor, Some(epoch));
             let (delta, ends) = if !gap && (active || (self.sequence != 0 && settled)) {
                 adapter_output(
-                    view.replay_after(self.sequence),
+                    view.replay_after(cursor),
                     &receipt.id,
                     active && !settled,
                 )
@@ -723,7 +729,6 @@ pub(crate) mod inbound {
                 (String::new(), Vec::new())
             };
             self.sequence = view.sequence;
-            self.epoch = Some(view.replay_epoch.clone());
             let turn = receipt.turn_index.and_then(|i| view.history.turns.get(i));
             let mut state = json!({
                 "model": receipt.model, "created": receipt.admitted_ns / 1_000_000_000,
@@ -732,6 +737,7 @@ pub(crate) mod inbound {
             });
             if settled {
                 state["text"] = json!(final_text(receipt, turn));
+                state["narration"] = json!(narration(turn));
                 state["tools"] = json!(completed_tools(turn));
             }
             Ok((state, receipt.turn_index))
@@ -756,14 +762,28 @@ pub(crate) mod inbound {
             .result
             .as_ref()
             .and_then(|value| value["text"].as_str())
-            .filter(|s| !s.is_empty())
             .or_else(|| {
                 turn?.entries.iter().rev().find_map(|entry| match entry {
-                    Entry::Assistant { text, .. } if !text.is_empty() => Some(text.as_str()),
+                    Entry::Assistant { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
             })
             .unwrap_or_default()
+    }
+
+    // Only assistant text preceding the final segment belongs to the
+    // narration. Never expose user corrections, hidden reasoning or tool data.
+    fn narration(turn: Option<&Turn>) -> Vec<&str> {
+        let mut messages: Vec<_> = turn.into_iter()
+            .flat_map(|turn| &turn.entries)
+            .filter_map(|entry| match entry {
+                Entry::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        messages.pop();
+        messages.retain(|text| !text.is_empty());
+        messages
     }
 
     fn completed_tools(turn: Option<&Turn>) -> Vec<Value> {

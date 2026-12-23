@@ -222,7 +222,7 @@ impl Shared {
         };
         let receipt = self
             .admit(session, text, Vec::new(), Some(input_id), true, &Default::default(), AdmissionOrigin::Background {
-                unattended: false, scheduled_route: None, submitter, client: Some(peer),
+                inbound: false, unattended: false, scheduled_route: None, submitter, client: Some(peer),
             }, None)
             .await?;
         let mut result = if peer.canonical {
@@ -246,7 +246,7 @@ impl Shared {
     ) -> RpcResult {
         Attachment::validate_set(&attachments).map_err(|error| RpcError::invalid(error.to_string()))?;
         let origin = AdmissionOrigin::Background {
-            unattended, scheduled_route: None, submitter: None, client: Some(peer),
+            inbound: true, unattended, scheduled_route: None, submitter: None, client: Some(peer),
         };
         self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None).await
     }
@@ -260,7 +260,7 @@ impl Shared {
         if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter, client: None };
+        let origin = AdmissionOrigin::Background { inbound: false, unattended, scheduled_route, submitter, client: None };
         self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None).await
     }
 

@@ -114,7 +114,7 @@ async fn tool_narration_is_separate_from_the_final_assistant_segment() {
             [
                 json!({"delta":"One "}),
                 json!({"delta":"🔎Answer","segment_ends":["🔎".len()]}),
-                json!({"status":"completed","text":"Answer."}),
+                json!({"status":"completed","narration":["One 🔎"],"text":"Answer."}),
             ],
         )
         .await;
@@ -129,7 +129,7 @@ async fn tool_narration_is_separate_from_the_final_assistant_segment() {
             protocol,
             [
                 json!({"delta":"checking..."}),
-                json!({"status":"completed","segment_ends":[0],"text":"ready"}),
+                json!({"status":"completed","narration":["checking..."],"segment_ends":[0],"text":"ready"}),
             ],
         )
         .await;
@@ -183,7 +183,7 @@ async fn several_merged_narrations_use_distinct_items_and_shift_tool_indices() {
     let events = frames(Protocol::Responses, [
         json!({"delta":"first "}),
         json!({"delta":"🌍中ok","segment_ends":[4,7,7]}),
-        json!({"status":"completed","text":"okay","tools":[{"name":"terminal","approved":true}]}),
+        json!({"status":"completed","narration":["first 🌍","中"],"text":"okay","tools":[{"name":"terminal","approved":true}]}),
     ]).await;
     assert_message_items(&events, &["first 🌍", "中", "okay"]);
     let output = events.last().unwrap()["response"]["output"]
@@ -230,7 +230,7 @@ async fn empty_boundaries_create_no_phantom_narrations() {
         Protocol::Responses,
         [
             json!({"delta":"starting","segment_ends":[0,0]}),
-            json!({"status":"completed","text":"","segment_ends":[0,0]}),
+            json!({"status":"completed","narration":["starting"],"text":"","segment_ends":[0,0]}),
         ],
     )
     .await;
@@ -261,5 +261,33 @@ async fn failed_and_cancelled_turns_never_emit_success_or_a_private_partial_repl
                 .to_string()
                 .contains("sensitive partial text")
         );
+    }
+}
+
+#[tokio::test]
+async fn the_committed_message_sequence_fills_gaps_without_rewriting_live_items() {
+    let output = frames(
+        Protocol::Responses,
+        [
+            json!({"delta":"chec"}),
+            json!({"gap":true,"delta":"unguarded tail"}),
+            json!({"status":"completed","narration":["checking","done"],"text":"ready"}),
+        ],
+    )
+    .await;
+    assert_eq!(chunks(&output), ["chec", "king", "done", "ready"]);
+    assert_message_items(&output, &["checking", "done", "ready"]);
+    for narration in [json!([]), json!(["replacement"])] {
+        let refused = frames(
+            Protocol::Responses,
+            [
+                json!({"delta":"checking","segment_ends":[8]}),
+                json!({"status":"completed","narration":narration,"text":"finish"}),
+            ],
+        )
+        .await;
+        assert!(!completed(&refused));
+        assert_eq!(refused.last().unwrap()["type"], "error");
+        assert_eq!(chunks(&refused), ["checking"]);
     }
 }

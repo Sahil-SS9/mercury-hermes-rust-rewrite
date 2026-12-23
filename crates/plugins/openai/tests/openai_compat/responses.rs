@@ -10,6 +10,23 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
     let last = request["messages"].as_array()?.last()?;
     let content = last["content"].as_str()?;
     let builder = Response::builder().header(header::CONTENT_TYPE, "text/event-stream");
+    if content == "evict old events" {
+        let delta = json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]});
+        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        let body =
+            format!("data: {delta}\n\n").repeat(650) + &format!("data: {end}\n\ndata: [DONE]\n\n");
+        return Some(builder.body(axum::body::Body::from(body)).unwrap());
+    }
+    if let Some(count) = match content {
+        "queued first" => Some(7),
+        "queued second" => Some(13),
+        _ => None,
+    } {
+        let answer = json!({"choices":[{"index":0,"delta":{"content":format!("answer to {content}")},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":count,"total_tokens":count+3}});
+        let body = format!("data: {answer}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        return Some(builder.body(axum::body::Body::from(body)).unwrap());
+    }
     if content == "incremental sentinel" {
         let frames = futures_util::stream::unfold((false, release), |(sent, gate)| async move {
             let frame = if sent {
@@ -32,7 +49,7 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
                 .unwrap(),
         );
     }
-    if content == "approval fixture" {
+    if matches!(content, "approval fixture" | "narrated approval") {
         let command = if cfg!(windows) {
             r#"echo marker >> fixture-marker.txt && powershell.exe -NoProfile -Command "Start-Sleep -Seconds 1""#
         } else {
@@ -42,7 +59,12 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
             "name":"terminal","arguments":json!({"command":command}).to_string()
         }});
         let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
-        let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        let mut body = String::new();
+        if content == "narrated approval" {
+            let intro = json!({"choices":[{"index":0,"delta":{"content":"checking fixture now"},"finish_reason":null}]});
+            body.push_str(&format!("data: {intro}\n\n"));
+        }
+        body.push_str(&format!("data: {delta}\n\ndata: [DONE]\n\n"));
         return Some(builder.body(axum::body::Body::from(body)).unwrap());
     }
     None
@@ -159,6 +181,13 @@ async fn streams_deliver_before_settlement_and_complete_once() {
         let release = Arc::new(AtomicBool::new(false));
         let provider = Provider::start_gated(release.clone()).await;
         let gateway = launch(home.path(), &provider).await;
+        let previous = send(
+            post(&gateway, "/v1/responses").json(&json!({"input":"evict old events"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(previous["output"][0]["content"][0]["text"], "x".repeat(650));
+        let session = previous["mercury"]["session_id"].as_str().unwrap();
         let request = if chat {
             post(&gateway, "/v1/chat/completions").json(&json!({"stream":true,
                 "messages":[{"role":"user","content":"incremental sentinel"}]}))
@@ -167,6 +196,7 @@ async fn streams_deliver_before_settlement_and_complete_once() {
                 .json(&json!({"input":"incremental sentinel","stream":true}))
         };
         let mut response = request
+            .header(SESSION_HEADER, session)
             .timeout(Duration::from_secs(30))
             .send()
             .await
@@ -432,5 +462,137 @@ async fn disconnect_during_native_tool_execution_and_replay_only_one_effect() {
     );
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
     assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "marker");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_responses_keep_individual_answers_and_usage() {
+    for background in [false, true] {
+        let home = TempDir::new().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let provider = Provider::start_gated(release.clone()).await;
+        let gateway = launch(home.path(), &provider).await;
+        let held = send(
+            post(&gateway, "/v1/responses")
+                .json(&json!({"input":"hold this turn","background":true})),
+            StatusCode::OK,
+        )
+        .await;
+        wait_for_provider_requests(&provider, 1).await;
+        let mut pending = vec![];
+        for (input, count) in [("queued first", 7), ("queued second", 13)] {
+            let response = post(&gateway, "/v1/responses")
+                .header(
+                    SESSION_HEADER,
+                    held["mercury"]["session_id"].as_str().unwrap(),
+                )
+                .header("Idempotency-Key", format!("queue-{count}"))
+                .json(&json!({"input":input,"stream":true,"background":background}))
+                .timeout(Duration::from_secs(45))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            pending.push((response, input, count));
+        }
+        assert_ne!(
+            pending[0].0.headers()["x-mercury-admission-id"],
+            pending[1].0.headers()["x-mercury-admission-id"]
+        );
+        assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+        release.store(true, Ordering::Relaxed);
+        for (response, input, count) in pending {
+            let events = data(&response.text().await.unwrap());
+            let completed = &events.last().unwrap()["response"];
+            assert_eq!(completed["status"], "completed", "{events:?}");
+            assert_eq!(
+                completed["output"][0]["content"][0]["text"],
+                format!("answer to {input}"),
+                "{completed}"
+            );
+            assert_eq!(completed["usage"]["output_tokens"], count);
+            let path = format!("/v1/responses/{}", completed["id"].as_str().unwrap());
+            assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, *completed);
+        }
+        assert_eq!(provider.requests.load(Ordering::Relaxed), 3);
+        gateway.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
+    let home = TempDir::new().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let changes = json!({"approval_mode":"manual"});
+    mercury_engine::settings::ProfileSettings::update(&library, changes.as_object().unwrap())
+        .unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let request = |owner: &RunningGateway, stream: bool| {
+        post(owner, "/v1/responses")
+            .header("Idempotency-Key", "narration")
+            .json(&json!({"input":"narrated approval","background":true,"stream":stream}))
+            .timeout(Duration::from_secs(45))
+    };
+    let mut response = request(&gateway, true).send().await.unwrap();
+    let session = response.headers()[SESSION_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let admission = response.headers()["x-mercury-admission-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&bytes).contains("checking fixture now") {
+            bytes.extend(response.chunk().await.unwrap().unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    approve_marker(&gateway, &session, &admission).await;
+    bytes.extend(response.bytes().await.unwrap());
+    let frames = String::from_utf8(bytes).unwrap();
+    assert!(!frames.contains("fixture-marker.txt"));
+    let events = data(&frames);
+    let completed = &events.last().unwrap()["response"];
+    let items = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .map(|event| event["item"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 4, "{completed}");
+    assert_eq!(items[0]["content"][0]["text"], "checking fixture now");
+    assert_eq!(items[1]["content"][0]["text"], REPLY);
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_eq!(completed["output"], json!(items));
+    let path = format!("/v1/responses/{}", completed["id"].as_str().unwrap());
+    assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, *completed);
+    gateway.shutdown().await.unwrap();
+    let gateway = launch(home.path(), &provider).await;
+    assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, *completed);
+    assert_eq!(
+        send(request(&gateway, false), StatusCode::OK).await,
+        *completed
+    );
+    let frames = request(&gateway, true)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let replay = data(&frames);
+    assert_eq!(replay.last().unwrap()["response"], *completed);
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"].clone())
+            .collect::<Vec<_>>(),
+        items
+    );
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
     gateway.shutdown().await.unwrap();
 }

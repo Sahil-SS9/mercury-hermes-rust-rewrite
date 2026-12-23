@@ -211,27 +211,45 @@ impl Observer {
         self.text(receipt, state, &delta[start..]);
     }
 
-    fn finish_response(&mut self, mut response: Value) {
-        if response["status"] == "completed" {
-            if self.sent.is_empty() {
-                self.begin_message();
-            }
-            let index = self.completed.len();
-            response["output"][0]["id"] = json!(wire::message_id(&self.run, index));
-            self.close_message(&response["output"][0]);
-            if let Some(items) = response["output"].as_array_mut() {
-                items.splice(..0, self.completed.drain(..));
-            }
-            for (index, item) in response["output"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .skip(index + 1)
-            {
+    // Both a fresh replay and a live observer finish from the exact same
+    // ordered output as GET. A late observer may have missed whole messages.
+    fn finish_items(&mut self, receipt: &Value, state: &Value, response: &Value) -> bool {
+        let items = response["output"]
+            .as_array()
+            .expect("Responses output array");
+        if !items.starts_with(&self.completed) {
+            return false;
+        }
+        for (index, item) in items.iter().enumerate().skip(self.completed.len()) {
+            if item["type"] == "message" {
+                let text = item["content"][0]["text"].as_str().unwrap_or_default();
+                let Some(suffix) = text.strip_prefix(&self.sent) else {
+                    return false;
+                };
+                self.text(receipt, state, suffix);
+                if self.sent.is_empty() {
+                    self.begin_message();
+                }
+                self.close_message(item);
+                self.completed.push(item.clone());
+                self.sent.clear();
+            } else {
                 let payload = json!({"output_index":index,"item":item});
                 self.event("response.output_item.added", payload.clone());
                 self.event("response.output_item.done", payload);
+            }
+        }
+        true
+    }
+
+    fn finish_response(&mut self, receipt: &Value, state: &Value) {
+        let response = wire::response(receipt, state, false);
+        if response["status"] == "completed" {
+            if !self.finish_items(receipt, state, &response) {
+                self.error(
+                    "The final reply changed during streaming. Retrieve the native run receipt",
+                );
+                return;
             }
             self.event("response.completed", json!({"response":response}));
         } else if response["status"] == "cancelled" {
@@ -243,7 +261,7 @@ impl Observer {
 
     fn finish(&mut self, receipt: &Value, state: &Value) {
         self.done = true;
-        if state["status"] == "completed" {
+        if self.protocol == Protocol::Chat && state["status"] == "completed" {
             // A completed replay can have no deltas, or a ring-buffer gap.
             // Send only the unseen suffix of the authoritative result.
             let text = state["text"].as_str().unwrap_or_default();
@@ -258,7 +276,7 @@ impl Observer {
             self.text(receipt, state, delta);
         }
         match self.protocol {
-            Protocol::Responses => self.finish_response(wire::response(receipt, state, false)),
+            Protocol::Responses => self.finish_response(receipt, state),
             Protocol::Chat if state["status"] == "completed" => {
                 self.data(wire::chat(receipt, state, json!({}), true, true));
                 if self.usage {
@@ -279,7 +297,7 @@ impl Observer {
         }
         self.gap |= state["gap"] == true;
         let terminal = state["settled"] == true;
-        if !self.gap {
+        if !self.gap && (!terminal || self.protocol == Protocol::Chat) {
             // At settlement the receipt is the only source of new text, but a
             // boundary can still close a narration emitted on the previous poll.
             let delta = if terminal {

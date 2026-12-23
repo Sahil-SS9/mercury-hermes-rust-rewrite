@@ -66,9 +66,17 @@ pub(super) fn response(receipt: &Value, state: &Value, opening: bool) -> Value {
         state["status"].as_str().unwrap_or("failed")
     };
     if status == "completed" {
+        for text in state["narration"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            output.push(message(run, output.len(), Some(text)));
+        }
         output.push(message(
             run,
-            0,
+            output.len(),
             Some(state["text"].as_str().unwrap_or_default()),
         ));
         append_tools(&mut output, run, &state["tools"]);
