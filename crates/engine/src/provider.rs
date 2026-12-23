@@ -17,6 +17,7 @@ use std::{
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
+pub const GOOGLE_AI_STUDIO: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
@@ -38,7 +39,7 @@ mod missing_model;
 mod inference;
 mod limits;
 mod dialing;
-pub(crate) use responses_reasoning::clear_replay;
+pub(crate) use responses_reasoning::{clear_opaque_replay, clear_replay};
 mod responses_reasoning;
 
 pub(crate) use responses_reasoning::Part as ResponsePart;
@@ -194,7 +195,12 @@ impl Config {
         }
         if self.kind.is_auto() && matches!(
             url.host_str(),
-            Some("openrouter.ai" | "api.openai.com" | "api.anthropic.com")
+            Some(
+                "openrouter.ai"
+                    | "api.openai.com"
+                    | "api.anthropic.com"
+                    | "generativelanguage.googleapis.com"
+            )
         ) {
             ensure!(
                 !self.api_key.trim().is_empty(),
@@ -486,6 +492,10 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
         ("openrouter.ai", "/api/v1" | "/api/v1/chat/completions") => Some("OPENROUTER_API_KEY"),
         ("api.openai.com", "" | "/v1" | "/v1/chat/completions") => Some("OPENAI_API_KEY"),
         ("api.anthropic.com", "" | "/v1" | "/v1/messages") => Some("ANTHROPIC_API_KEY"),
+        (
+            "generativelanguage.googleapis.com",
+            "/v1beta/openai" | "/v1beta/openai/chat/completions",
+        ) => Some("GEMINI_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
@@ -509,7 +519,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
         messages.push(json!({"role":"user","content":format!("[Summary of the earlier part of this conversation, written to fit the model's context. It is background, not a new request.]\n{}", summary.text)}));
         messages.push(json!({"role":"assistant","content":"Understood. I will continue from there."}));
     }
-    for turn in &history.turns[skipped..] {
+    let remaining = &history.turns[skipped.min(history.turns.len())..];
+    let latest_turn = remaining.len().saturating_sub(1);
+    for (turn_index, turn) in remaining.iter().enumerate() {
+        let current_turn = turn_index == latest_turn;
         // A running turn maps one entry to one message; callers rely on that.
         let stopped = match turn.status {
             Status::Complete | Status::Running => None,
@@ -541,7 +554,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
-                        responses_reasoning::attach(&mut value, &saved.parts, same_route);
+                        responses_reasoning::attach(&mut value, &saved.parts, same_route, current_turn);
                     }
                     if !calls.is_empty() {
                         value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
@@ -1670,6 +1683,19 @@ pub(crate) struct Provider {
     fallback_credentials: Option<Vec<String>>,
     fallback_lacks_pdf: bool,
     pub(crate) pool_member: Option<crate::fallback::Member>,
+    clock: Clock,
+}
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[cfg_attr(test, mutants::skip)]
+fn system_clock() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+pub(crate) fn test_clock(now: Arc<std::sync::atomic::AtomicI64>) -> Clock {
+    Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
@@ -1787,6 +1813,7 @@ impl Provider {
             fallback_credentials: None,
             fallback_lacks_pdf: false,
             pool_member: None,
+            clock: Arc::new(system_clock),
         })
     }
 
@@ -1984,6 +2011,20 @@ impl Provider {
             && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
     }
 
+    pub(crate) fn persistent_turn(&self, tools: &[Value]) -> bool {
+        self.protocol == Protocol::Responses
+            && self.config.kind == ProviderKind::Auto
+            && !tools.is_empty()
+            && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
+            && responses_reasoning::persistent_model(&self.config.model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
     pub(crate) fn options(&self) -> &crate::models::GenerationOptions { &self.options }
 
     fn error_message(&self, raw: &str) -> String {
@@ -2053,7 +2094,7 @@ impl Provider {
             crate::attachment::omit_audio(&mut messages, reason);
         }
         let mut body = self.stream_body(&messages, tools)?;
-        self.apply_generation_options(&mut body)?;
+        self.prepare_generation(&mut body, tools)?;
         let keep_items = self.protocol == Protocol::Responses;
         if self.keeps_response_reasoning() {
             body["include"] = json!(["reasoning.encrypted_content"]);
@@ -2075,7 +2116,7 @@ impl Provider {
                 let retry = Provider::build(self.config.clone(), retry_options, true)?;
                 let keep_items = retry.protocol == Protocol::Responses;
                 let mut retry_body = retry.stream_body(&messages, tools)?;
-                retry.apply_generation_options(&mut retry_body)?;
+                retry.prepare_generation(&mut retry_body, tools)?;
                 if retry.keeps_response_reasoning() {
                     retry_body["include"] = json!(["reasoning.encrypted_content"]);
                 }
@@ -2111,6 +2152,8 @@ impl Provider {
         let mut messages = messages.to_vec();
         if self.protocol != Protocol::Responses {
             responses_reasoning::clear_for_other_protocols(&mut messages);
+        } else if !self.persistent_turn(tools) {
+            responses_reasoning::strip_timing_replay(&mut messages);
         }
         let mut body = match self.protocol {
             Protocol::OpenAi => {
@@ -2185,6 +2228,28 @@ impl Provider {
         (protocol != self.protocol).then_some(protocol)
     }
 
+    fn prepare_generation(&self, body: &mut Value, tools: &[Value]) -> Result<()> {
+        self.apply_generation_options(body)?;
+        if self.persistent_turn(tools) {
+            responses_reasoning::enable_persistent(body)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_request_wire<'a>(
+        &self,
+        body: &'a mut Value,
+        compact: &'a mut Option<checkpoints::Attempt>,
+        replay: Option<&str>,
+        scope: &str,
+        credential: &RequestCredential,
+    ) -> Result<&'a Value> {
+        self.revalidate_replay(body, compact, replay, scope, credential)?;
+        let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+        responses_reasoning::check_input_deadline(&wire["input"], (self.clock)())?;
+        Ok(wire)
+    }
+
     pub(crate) fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
         if self.config.kind.is_opencode_go() {
             return self.apply_opencode_go_options(body);
@@ -2207,7 +2272,7 @@ impl Provider {
             return Ok(());
         }
         let mut options = self.options.clone();
-        let selected = options.reasoning_effort.take();
+        let selected = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => options.apply_responses(body)?,
             Protocol::Anthropic | Protocol::OpenAi => options.apply(body, self.protocol == Protocol::Anthropic)?,
@@ -2245,7 +2310,7 @@ impl Provider {
 
     fn apply_opencode_go_options(&self, body: &mut Value) -> Result<()> {
         let mut options = self.options.clone();
-        let effort = options.reasoning_effort.take();
+        let effort = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => {
                 options.apply_responses(body)?;
@@ -2278,7 +2343,7 @@ impl Provider {
     /// disable thinking accept it. Per-route translation mirrors the documented controls.
     fn apply_commandcode_options(&self, body: &mut Value) -> Result<()> {
         let mut options = self.options.clone();
-        let effort = options.reasoning_effort.take();
+        let effort = options.take_fixed_effort();
         match self.protocol {
             Protocol::Responses => {
                 options.apply_responses(body)?;
@@ -2624,8 +2689,7 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
-            self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
-            let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+            let wire = self.prepare_request_wire(body, &mut compact, replay, &scope, &credential)?;
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
@@ -2678,7 +2742,7 @@ impl Provider {
                     if let Some(attempt) = compact.take() {
                         attempt.discard_reasoning()?;
                     }
-                    self.discard_wire_continuation(body);
+                    self.discard_wire_continuation(body, true);
                     rejected_reasoning = true;
                     continue;
                 }
@@ -2693,14 +2757,16 @@ impl Provider {
         }
     }
 
-    fn discard_wire_continuation(&self, body: &mut Value) {
+    fn discard_wire_continuation(&self, body: &mut Value, keep_timing: bool) {
         if self.protocol == Protocol::Responses {
             if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction");
-                for item in input {
+                input.retain_mut(|item| {
+                    // A same-route retry needs the original deadline and its required ids.
+                    if responses_reasoning::is_timing(item) { return keep_timing; }
                     if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
-                }
+                    !matches!(item["type"].as_str(), Some("reasoning" | "compaction"))
+                });
             }
         } else if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
             clear_replay(messages);

@@ -36,6 +36,13 @@ async fn model(
             }]}),
             "tool_calls",
         ),
+        Some("find-doc") if last["role"] == "user" => (
+            json!({"tool_calls":[{
+                "index":0,"id":"warlock-find","type":"function",
+                "function":{"name":"warlock_archivist_search","arguments":r#"{"query":"Original"}"#}
+            }]}),
+            "tool_calls",
+        ),
         Some("move-doc") if last["role"] == "user" => (
             json!({"tool_calls":[{
                 "index":0,"id":"warlock-move","type":"function",
@@ -325,6 +332,19 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
             assert!(!repo.join("docs/b.md").exists());
         }
     }
+    let (events, _receiver) = async_channel::unbounded();
+    session
+        .turn(
+            config.clone(),
+            "find-doc".into(),
+            events,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let hits = last_tool(&session);
+    assert_eq!(hits["result"][0]["path"], "docs/a.md", "{hits}");
+
     for (prompt, expected) in [("skills:managed", 0), ("skills", 6), ("skills:WARLOCK", 6)] {
         let (events, _receiver) = async_channel::unbounded();
         session

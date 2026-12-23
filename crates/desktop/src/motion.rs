@@ -82,10 +82,12 @@ impl Reveal {
     /// How far below its resting place the surface still is; callers add it to their offset.
     pub(super) fn rise(&self) -> f32 { RISE * (1.0 - self.progress()) }
 
-    /// `surface` under a veil of `ground` (its own fill) that clears as it arrives.
+    /// `surface` under a veil of `ground` (its own fill) that clears as it arrives. The surface stays
+    /// the first child of one stack throughout, so its widget state (such as the focus a picker gives
+    /// its search field when it opens) survives the veil leaving.
     pub(super) fn surface<'a, M: 'a>(&self, surface: Element<'a, M>, ground: Color, radius: f32) -> Element<'a, M> {
         let t = self.progress();
-        if t >= 1.0 { return surface; }
+        if t >= 1.0 { return stack![surface].into(); }
         let veil = container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| container::Style {
             background: Some(Color { a: 1.0 - t, ..ground }.into()),
             border: iced::Border { radius: radius.into(), ..Default::default() }, ..Default::default()
@@ -143,6 +145,35 @@ mod tests {
         reveal.sync(Some("menu".into()), start + SLOW);
         assert!(!reveal.animating());
         assert!(reveal.rise() < 0.01 && (reveal.scrim(0.22) - 0.22).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_surface_keeps_keyboard_focus_when_its_reveal_settles() {
+        use iced::advanced::widget::{Tree, tree::Tag};
+        use iced::widget::text_input;
+        type Input = text_input::State<<iced::Renderer as iced::advanced::text::Renderer>::Paragraph>;
+        fn input(tree: &mut Tree) -> Option<&mut Input> {
+            if tree.tag == Tag::of::<Input>() { return Some(tree.state.downcast_mut::<Input>()); }
+            tree.children.iter_mut().find_map(input)
+        }
+        let view = |reveal: &Reveal| -> Element<'static, ()> {
+            reveal.surface(text_input("Search models…", "").on_input(|_| ()).into(), Color::BLACK, 8.0)
+        };
+        let start = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.update(Event::Reduced(false));
+        // The model picker focuses its search field while the surface is still arriving.
+        reveal.sync(Some("models".into()), start);
+        let mut tree = Tree::new(view(&reveal).as_widget());
+        assert_eq!(tree.children.len(), 2, "no veil while the surface arrives");
+        input(&mut tree).unwrap().focus();
+        // The veil covers the surface until the reveal settles at BASE, then leaves for good.
+        for (step, layers) in [(BASE / 2, 2), (BASE, 1), (SLOW, 1)] {
+            reveal.sync(Some("models".into()), start + step);
+            tree.diff(view(&reveal).as_widget());
+            assert_eq!(tree.children.len(), layers, "wrong layers at {step:?}");
+            assert!(input(&mut tree).unwrap().is_focused(), "focus lost at {step:?}");
+        }
     }
 
     #[test]
