@@ -166,6 +166,9 @@ async fn bot_api(
     Path((_bot, method)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if method == "getChatMember" && body["user_id"] == 73 {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+    }
     let mut api = api.lock().unwrap();
     api.calls.push((method.clone(), body.clone()));
     match method.as_str() {
@@ -227,6 +230,7 @@ async fn bot_api(
             )
         }
         "getChat" => answer(json!({"id":body["chat_id"],"type":"private"})),
+        "getChatMember" => answer(json!({"user":{"id":body["user_id"]},"status":"member"})),
         "setMyCommands" | "answerCallbackQuery" | "sendMessageDraft" | "sendChatAction" => {
             answer(json!(true))
         }

@@ -689,6 +689,9 @@ async fn stop_before_binding(forum: bool) {
     let (_root, model, fixture, gateway) = opening().await;
     let mut settings = fixture.settings(false);
     settings["access"]["operators"] = json!(["42"]);
+    if forum {
+        settings["access"]["operator_roles"] = json!(["telegram-admin:-100123"]);
+    }
     let album = |update, topic, file| {
         let mut item = if forum { forum_message(update, topic, "") } else { message(update, 42, "") };
         if forum {
@@ -707,10 +710,18 @@ async fn stop_before_binding(forum: bool) {
     }
     let mut stop = if forum { forum_message(152, 7, "/stop") } else { message(152, 42, "/stop") };
     stop["message"]["message_thread_id"] = json!(7);
-    fixture.queue(vec![album(150, 7, "old"), album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
+    let mut other = album(151, 8, "other");
+    if forum {
+        // A slow membership lookup outlasts the first album's collection window.
+        other["message"]["from"]["id"] = json!(73);
+    }
+    fixture.queue(vec![album(150, 7, "old"), other, stop.clone(), album(153, 7, "new")]);
     fixture.queue(vec![stop]);
     fixture.create(&gateway, settings).await;
     wait_for_sent_replies(&gateway, 2).await;
+    if forum {
+        assert!(fixture.requests("getChatMember").iter().any(|req| req["user_id"] == 73));
+    }
     let mut files: Vec<_> = fixture.requests("getFile").into_iter().map(|req| req["file_id"].clone()).collect();
     files.sort_by_key(|value| value.to_string());
     assert_eq!(files, [json!("new"), json!("other")]);

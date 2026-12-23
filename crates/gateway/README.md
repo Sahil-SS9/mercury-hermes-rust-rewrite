@@ -898,7 +898,7 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
 
-Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. When polling, Mercury holds that sender’s pending downloads in the topic until it processes a `/stop` from the same batch, even if a membership check takes longer than the album collection window. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
 
 ### Tools and approvals
 
