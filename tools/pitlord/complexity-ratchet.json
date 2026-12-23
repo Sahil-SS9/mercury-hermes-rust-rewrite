@@ -1,8 +1,7 @@
 {
   "version": 1,
   "entries": {
-    "crates/desktop/src/accounts.rs#update": 42,
-    "crates/desktop/src/accounts.rs#view": 27,
+    "crates/desktop/src/accounts.rs#update": 41,
     "crates/desktop/src/artifacts.rs#preview": 26,
     "crates/desktop/src/artifacts.rs#update": 30,
     "crates/desktop/src/artifacts/portal.rs#update": 32,

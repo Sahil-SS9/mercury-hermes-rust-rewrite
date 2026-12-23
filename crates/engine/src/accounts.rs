@@ -199,9 +199,60 @@ fn qwen_creds_path() -> Option<PathBuf> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status { pub logged_in: bool, pub source: String }
+/// A reference to a saved sign-in that cannot be used or renewed.
+/// UI actions carry a revision, never the grant or either token.
+#[derive(Clone, PartialEq)]
+pub struct UnavailableSignIn {
+    id: String,
+    revision: [u8; 32],
+}
+
+impl std::fmt::Debug for UnavailableSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnavailableSignIn([private])")
+    }
+}
+
+impl UnavailableSignIn {
+    fn from_saved(id: &str, account: &Value) -> Option<Self> {
+        if current(account).is_some() || renewal_key(account).is_some() {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            revision: crate::provider::digest(&[&account.to_string()]),
+        })
+    }
+
+    /// Only remove the same local entry. A replacement login, even an
+    /// expired one, needs a new decision from the user.
+    pub fn forget(&self) -> Result<()> {
+        self.forget_in(&Store::live()?)
+    }
+
+    fn forget_in(&self, store: &Store) -> Result<()> {
+        store.edit(|saved| {
+            let entry = saved
+                .get(&self.id)
+                .and_then(|account| Self::from_saved(&self.id, account));
+            ensure!(
+                entry.as_ref() == Some(self),
+                "The saved sign-in changed. Review it again."
+            );
+            saved.remove(&self.id);
+            Ok(())
+        })
+    }
+}
+
 pub fn status(id: &str) -> Status {
+    settings_status(id).0
+}
+
+/// Read availability and the optional local recovery action together.
+pub fn settings_status(id: &str) -> (Status, Option<UnavailableSignIn>) {
     if id == "qwen-oauth" {
-        return if qwen_creds_path().is_some_and(|path| qwen_available(&path)) {
+        let status = if qwen_creds_path().is_some_and(|path| qwen_available(&path)) {
             Status {
                 logged_in: true,
                 source: "Qwen CLI".into(),
@@ -209,43 +260,46 @@ pub fn status(id: &str) -> Status {
         } else {
             Status::default()
         };
+        return (status, None);
     }
     let Ok(store) = Store::live() else {
-        return Status::default();
+        return Default::default();
     };
     let dirs = directories::BaseDirs::new();
     saved_status(&store, id, dirs.as_ref().map(|dirs| dirs.home_dir()))
 }
 
-fn saved_status(store: &Store, id: &str, home: Option<&std::path::Path>) -> Status {
+fn saved_status(
+    store: &Store,
+    id: &str,
+    home: Option<&std::path::Path>,
+) -> (Status, Option<UnavailableSignIn>) {
     let Ok(saved) = store.read() else {
-        return Status::default();
+        return Default::default();
     };
-    if let Some(account) = saved.get(id) {
-        if current(account).is_some() || renewal_key(account).is_some() {
-            return Status {
-                logged_in: true,
-                source: "Signed in here".into(),
-            };
+    let source = if let Some(account) = saved.get(id) {
+        if let Some(entry) = UnavailableSignIn::from_saved(id, account) {
+            return (Status::default(), Some(entry));
         }
-        return Status::default();
-    }
-    if id == "claude-code"
+        "Signed in here"
+    } else if id == "claude-code"
         && home.is_some_and(|dir| dir.join(".claude/.credentials.json").is_file())
     {
-        return Status {
+        "Claude Code"
+    } else if store.cli_state(id).as_ref().and_then(current).is_some() {
+        "upstream CLI"
+    } else {
+        return Default::default();
+    };
+    (
+        Status {
             logged_in: true,
-            source: "Claude Code".into(),
-        };
-    }
-    if store.cli_state(id).as_ref().and_then(current).is_some() {
-        return Status {
-            logged_in: true,
-            source: "upstream CLI".into(),
-        };
-    }
-    Status::default()
+            source: source.into(),
+        },
+        None,
+    )
 }
+
 pub fn disconnect(id: &str) -> Result<bool> { Store::live()?.edit(|store| Ok(store.remove(id).is_some())) }
 
 // ---------------------------------------------------------------- device login
@@ -768,8 +822,8 @@ pub(super) mod tests {
         let store = temp_store(dir.path());
         let cli = dir.path().join("cli");
         std::fs::create_dir(&cli).unwrap();
-        let show = || saved_status(&store, "xai-oauth", Some(dir.path()));
-        let claude = || saved_status(&store, "claude-code", Some(dir.path()));
+        let show = || saved_status(&store, "xai-oauth", Some(dir.path())).0;
+        let claude = || saved_status(&store, "claude-code", Some(dir.path())).0;
         assert_eq!(claude(), Status::default());
         let external = dir.path().join(".claude");
         std::fs::create_dir(&external).unwrap();
@@ -837,14 +891,38 @@ pub(super) mod tests {
             Status::default(),
             "an expired local grant still shadows the CLI"
         );
+        let stale = || saved_status(&store, "xai-oauth", Some(dir.path())).1;
+        let remove = stale().expect("a saved but unavailable login is removable");
+        assert_eq!(format!("{remove:?}"), "UnavailableSignIn([private])");
         store
-            .save(
-                "xai-oauth",
-                json!({"access_token":"expired","expires_at":0,"refresh_token":"renewable"}),
-            )
+            .save("minimax-oauth", json!({"access_token":"neighbour"}))
             .unwrap();
+        let neighbour = store.read().unwrap()["minimax-oauth"].clone();
+        let cli_bytes = std::fs::read(cli.join("auth.json")).unwrap();
+        remove.forget_in(&store).unwrap();
+        assert_eq!(show().source, "upstream CLI");
+        assert!(stale().is_none());
+        assert!(remove.forget_in(&store).is_err());
+        assert_eq!(std::fs::read(cli.join("auth.json")).unwrap(), cli_bytes);
+        assert_eq!(
+            store.read().unwrap(),
+            BTreeMap::from([("minimax-oauth".into(), neighbour)])
+        );
+        for replacement in [
+            json!({"access_token":"local"}),
+            json!({"access_token":"expired","expires_at":0}),
+            json!({"access_token":"expired","expires_at":0,"refresh_token":"renewable"}),
+        ] {
+            store.save("xai-oauth", replacement).unwrap();
+            let before = store.read().unwrap();
+            assert!(remove.forget_in(&store).is_err());
+            assert_eq!(store.read().unwrap(), before);
+        }
+        assert!(stale().is_none());
         assert_eq!(show().source, "Signed in here");
         std::fs::write(&store.path, "unreadable").unwrap();
+        assert!(stale().is_none());
+        assert!(remove.forget_in(&store).is_err());
         assert_eq!(show(), Status::default());
         assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "unreadable");
     }

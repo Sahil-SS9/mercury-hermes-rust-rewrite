@@ -13,6 +13,7 @@ use iced::{Alignment, Border, Color, Element, Fill, Font, Task, widget::{Space, 
 pub(super) enum Action {
     Start(&'static str), Started(u64, Result<DeviceLogin, String>), Finished(u64, &'static str, Result<(), String>),
     Cancel, Use(&'static str), Disconnect(&'static str), External(&'static str), ToggleAll,
+    ForgetSaved(accounts::UnavailableSignIn),
     /// One report from the CLI sign-in `u64` identifies, and the user's side of it.
     Progress(u64, sign_in::Progress), Code(u64, sign_in::Code), Submit(u64), CancelAttempt(u64), Retry(u64), Open(u64),
     Checked(u64, std::path::PathBuf, &'static str, bool, Option<bool>),
@@ -85,11 +86,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.accounts.notice = Some(crate::tr_format!("Chats now use {} · {}.", "聊天现在使用 {} · {}。", "聊天現在使用 {} · {}。", tr(provider.name), provider.default_model));
         }
         Action::Use(_) => {}
-        Action::Disconnect(id) => match accounts::disconnect(id) {
-            Ok(true) => state.notice = Some(crate::tr_format!("{} was removed.", "已移除 {}。", "已移除 {}。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
-            Ok(false) => state.error = Some(crate::tr_format!("{} is signed in through its own CLI — sign out there.", "{} 已通过其 CLI 登录，请在那里退出。", "{} 已透過其 CLI 登入，請在那裡登出。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
-            Err(e) => state.error = Some(format!("{e:#}")),
-        },
+        Action::ForgetSaved(saved) => {
+            state.notice = None;
+            state.error = saved.forget().err().map(|e| format!("{e:#}"));
+        }
+        Action::Disconnect(id) => disconnect_saved(state, id),
         Action::External(id) => {
             let Some(provider) = accounts::provider(id) else { return Task::none() };
             state.notice = Some(crate::tr_format!("Running `{}` in the terminal. Finish the sign-in there, then come back.", "正在终端中运行 `{}`。请在那里完成登录后返回。", "正在終端機中執行 `{}`。請在那裡完成登入後返回。", provider.cli_command));
@@ -119,6 +120,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     Task::none()
 }
 
+fn disconnect_saved(state: &mut State, id: &str) {
+    match accounts::disconnect(id) {
+        Ok(true) => state.notice = Some(crate::tr_format!("{} was removed.", "已移除 {}。", "已移除 {}。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
+        Ok(false) => state.error = Some(crate::tr_format!("{} is signed in through its own CLI — sign out there.", "{} 已通过其 CLI 登录，请在那里退出。", "{} 已透過其 CLI 登入，請在那裡登出。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
+        Err(e) => state.error = Some(format!("{e:#}")),
+    }
+}
+
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.accounts; let p = ui::palette(app.dark);
     let mut col = column![].spacing(6);
@@ -137,7 +146,19 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     } else if let Some(id) = state.starting {
         col = col.push(text(crate::tr_format!("Starting sign-in for {}…", "正在启动 {} 登录…", "正在啟動 {} 登入…", accounts::provider(id).map_or(id, |p| tr(p.name)))).size(13).color(p.muted));
     }
-    let rows: Vec<_> = accounts::CATALOG.iter().map(|provider| (provider, sign_in::status(app, provider))).collect();
+    let mut rows = Vec::new();
+    for provider in accounts::CATALOG {
+        if provider.login.is_some() {
+            rows.push((provider, sign_in::status(app, provider)));
+            continue;
+        }
+        let (status, saved) = accounts::settings_status(provider.id);
+        if let Some(entry) = saved {
+            col = col.push(unavailable_row(app, provider, entry));
+        } else {
+            rows.push((provider, status));
+        }
+    }
     let (connected, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, s)| s.logged_in);
     let active = |id: &str| accounts::for_base_url(&app.config.base_url).is_some_and(|p| p.id == id);
     if !connected.is_empty() {
@@ -156,9 +177,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     if !collapsible || state.show_all {
         if !connected.is_empty() { col = col.push(group_label(tr("Other providers"), app.dark)); }
         for (provider, _) in &others {
-            let press = match provider.flow { Flow::DeviceCode => Action::Start(provider.id), Flow::External => Action::External(provider.id) };
+            let press = sign_in_action(provider);
             let hint = if provider.flow == Flow::External && provider.login.is_none() { crate::tr_format!("{} · runs `{}` in the terminal", "{} · 在终端中运行 `{}`", "{} · 在終端機中執行 `{}`", tr(provider.description), provider.cli_command) } else { tr(provider.description).into() };
-            col = col.push(provider_row(provider.name, hint, None, (state.login.is_none() && state.starting.is_none() && !state.signing_out && (provider.login.is_none() || sign_in::local(app).is_some())).then_some(Message::Account(press)), app.dark));
+            col = col.push(provider_row(provider.name, hint, None, sign_in_available(app, provider).then_some(Message::Account(press)), app.dark));
         }
         for (name, hint, press) in [
             ("Fireworks", tr("Fast open models with one API key"), Message::SettingsView(settings::View::ApiKeys)),
@@ -178,6 +199,45 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     if let Some(e) = &state.error { col = col.push(text(e.clone()).size(12).color(Color::from_rgb8(192, 71, 72))); }
     else if let Some(n) = &state.notice { col = col.push(text(n.clone()).size(12).color(p.muted)); }
     col.into()
+}
+
+fn sign_in_available(app: &Mercury, provider: &accounts::Provider) -> bool {
+    let state = &app.accounts;
+    state.login.is_none()
+        && state.starting.is_none()
+        && !state.signing_out
+        && (provider.login.is_none() || sign_in::local(app).is_some())
+}
+
+fn sign_in_action(provider: &accounts::Provider) -> Action {
+    match provider.flow {
+        Flow::DeviceCode => Action::Start(provider.id),
+        Flow::External => Action::External(provider.id),
+    }
+}
+
+fn unavailable_row(
+    app: &Mercury,
+    provider: &'static accounts::Provider,
+    saved: accounts::UnavailableSignIn,
+) -> Element<'static, Message> {
+    let idle = sign_in_available(app, provider);
+    let hint = crate::tr_format!(
+        "Saved sign-in for {} is unavailable. Removing it keeps CLI accounts signed in.",
+        "{} 的已保存登录不可用。移除它不会退出 CLI 账户。",
+        "{} 的已儲存登入無法使用。移除後 CLI 帳戶仍會保持登入。",
+        tr(provider.name)
+    );
+    let actions = row![
+        button(text(tr("Sign in again")).size(12))
+            .padding([5, 12])
+            .on_press_maybe(idle.then_some(Message::Account(sign_in_action(provider)))),
+        button(text(tr("Remove")).size(12))
+            .padding([5, 8])
+            .style(button::text)
+            .on_press_maybe(idle.then_some(Message::Account(Action::ForgetSaved(saved)))),
+    ].spacing(6);
+    provider_row(provider.name, hint, Some(actions.into()), None, app.dark)
 }
 
 fn group_label(label: &str, dark: bool) -> Element<'_, Message> {

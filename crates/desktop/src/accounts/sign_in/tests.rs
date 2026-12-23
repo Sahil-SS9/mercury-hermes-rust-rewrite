@@ -216,3 +216,61 @@ fn sign_out_checks_the_account_and_preserves_an_unconfirmed_status() {
         assert!(app.accounts.cli_account.is_none());
     });
 }
+
+#[test]
+fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
+    use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let id = "xai-oauth";
+        let provider = accounts::provider(id).unwrap();
+        let cli = accounts::upstream_home().unwrap();
+        fs::create_dir_all(&cli).unwrap();
+        let external = cli.join("auth.json");
+        let borrowed =
+            json!({"providers": {id: {"tokens": {"access_token": "fixture-cli"}}}}).to_string();
+        fs::write(&external, &borrowed).unwrap();
+
+        let saved = mercury_engine::Session::default_dir()
+            .unwrap()
+            .join("accounts-oauth.json");
+        let neighbour = json!({"access_token": "fixture-other", "metadata": {"keep": true}});
+        let local = json!({
+            id: {"access_token": "fixture-expired", "expires_at": 0},
+            "minimax-oauth": neighbour
+        });
+        fs::write(&saved, local.to_string()).unwrap();
+        assert!(!status(&app, provider).logged_in);
+        let retry = click_label(super::super::view(&app), tr("Sign in again"));
+        assert!(matches!(
+            retry.as_slice(),
+            [Message::Account(Action::Start("xai-oauth"))]
+        ));
+        app.accounts.starting = Some(id);
+        for label in ["Sign in again", "Remove"] {
+            assert!(click_label(super::super::view(&app), tr(label)).is_empty());
+        }
+        app.accounts.starting = None;
+        let messages = click_label(super::super::view(&app), tr("Remove"));
+        assert_eq!(messages.len(), 1);
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.accounts.error.is_none(), "{:?}", app.accounts.error);
+        assert!(status(&app, provider).logged_in);
+        assert_eq!(status(&app, provider).source, "upstream CLI");
+        let labels = element_texts(super::super::view(&app));
+        assert!(labels.iter().any(|text| text.contains("upstream CLI")));
+        assert!(!labels.iter().any(|text| text == tr("Remove")));
+        assert_eq!(fs::read_to_string(external).unwrap(), borrowed);
+        let contents = fs::read_to_string(&saved).unwrap();
+        let plain = mercury_engine::secret::unseal(contents.trim()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&plain).unwrap(),
+            json!({"minimax-oauth": neighbour})
+        );
+    });
+}
