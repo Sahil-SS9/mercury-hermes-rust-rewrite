@@ -1444,7 +1444,7 @@ async fn connect_mcp_selected(
                     let cwd = match cwd { Some(c) => PathBuf::from(expand(&c)), None => plugin_root.clone() };
                     let scoped = cwd.canonicalize().ok().is_some_and(|c| c.starts_with(plugin_root.canonicalize().unwrap_or_default()) || c.starts_with(data.canonicalize().unwrap_or_default()));
                     if !scoped { errors.push(format!("{name}: cwd must stay inside the plugin")); continue }
-                    env.iter_mut().for_each(|(_, v)| *v = expand(v));
+                    crate::environment::expand_stdio_env(&mut env, std::env::vars_os(), &config_env, expand);
                     // The stock agent names the profile for its stdio servers; the server's own value wins.
                     env.insert(0, ("HERMES_HOME".into(), root.to_string_lossy().into_owned()));
                     env.extend(config_env.iter().cloned());
