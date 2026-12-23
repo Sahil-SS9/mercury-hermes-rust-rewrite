@@ -355,6 +355,10 @@ Chat history and the catalog live in `mercury.db`. The [session storage guide](.
 
 Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Keychain, Windows Credential Manager or the Linux Secret Service. Without one (a headless Linux host), they stay in files only your account can read. macOS may ask after an update whether Mercury may use the key.
 
+The Accounts page shows a borrowed upstream CLI sign-in only while its token is current. A saved Mercury account takes precedence. If its local store cannot be read, recover that account before using this route. If the account changes while a request waits for renewal, confirm the new sign-in and retry the request.
+
+Qwen uses the Qwen CLI’s own credentials. Mercury checks their availability without contacting a provider. During renewal, Mercury clients coordinate through `.mercury-qwen-refresh.lock` beside the credentials. If a sign-out or a different login is detected while renewal is pending, Mercury discards the late response. Confirm the account before retrying.
+
 ## Not done yet
 
 - **Live verification.** Packaged Windows and Linux smoke tests and [CLIProxyAPI fixtures](../crates/providers/cliproxyapi/PARITY_SPEC.md#local-acceptance-results) cover specific workflows. A reachable cloud agent, signed-in vendor accounts and live billing attribution need separate checks. SSH was tested against a local OpenSSH server with a stand-in for the remote Hermes.

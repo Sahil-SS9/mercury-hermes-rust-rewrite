@@ -156,8 +156,10 @@ impl Store {
     }
     /// One refresh at a time across windows and the gateway: a rotating refresh token is spent once.
     async fn refreshing(&self) -> Result<std::fs::File> {
+        Self::wait_for_refresh(self.lock_file("accounts-refresh.lock")?).await
+    }
+    async fn wait_for_refresh(lock: std::fs::File) -> Result<std::fs::File> {
         use fs2::FileExt;
-        let lock = self.lock_file("accounts-refresh.lock")?;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match lock.try_lock_exclusive() {
@@ -175,9 +177,12 @@ impl Store {
     /// A provider the upstream CLI signed in to (~/.hermes/auth.json), read-only.
     fn cli_state(&self, id: &str) -> Option<Value> {
         let store: Value = serde_json::from_slice(&std::fs::read(self.cli_home.as_ref()?.join("auth.json")).ok()?).ok()?;
-        let state = store.pointer(&format!("/providers/{id}"))?.clone();
-        (state.get("access_token").and_then(Value::as_str).is_some_and(|t| !t.is_empty())
-            || state.pointer("/tokens/access_token").and_then(Value::as_str).is_some_and(|t| !t.is_empty())).then_some(state)
+        let state = store.pointer(&format!("/providers/{id}"))?;
+        let mut tokens = state.get("tokens").unwrap_or(state).as_object()?.clone();
+        if let Some(expiry) = state.get("expires_at") {
+            tokens.entry("expires_at").or_insert_with(|| expiry.clone());
+        }
+        Some(Value::Object(tokens))
     }
 }
 fn save(id: &str, state: Value) -> Result<()> { Store::live()?.save(id, state) }
@@ -195,16 +200,50 @@ fn qwen_creds_path() -> Option<PathBuf> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status { pub logged_in: bool, pub source: String }
 pub fn status(id: &str) -> Status {
-    let Ok(store) = Store::live() else { return Status::default() };
-    if store.read().ok().and_then(|s| s.get(id)?["access_token"].as_str().map(str::to_owned)).is_some_and(|t| !t.is_empty()) {
-        return Status { logged_in: true, source: "Signed in here".into() };
+    if id == "qwen-oauth" {
+        return if qwen_creds_path().is_some_and(|path| qwen_available(&path)) {
+            Status {
+                logged_in: true,
+                source: "Qwen CLI".into(),
+            }
+        } else {
+            Status::default()
+        };
     }
-    match id {
-        "qwen-oauth" => if qwen_creds_path().is_some_and(|p| p.is_file()) { return Status { logged_in: true, source: "Qwen CLI".into() } },
-        "claude-code" => if directories::BaseDirs::new().is_some_and(|d| d.home_dir().join(".claude/.credentials.json").is_file()) { return Status { logged_in: true, source: "Claude Code".into() } },
-        _ => {}
+    let Ok(store) = Store::live() else {
+        return Status::default();
+    };
+    let dirs = directories::BaseDirs::new();
+    saved_status(&store, id, dirs.as_ref().map(|dirs| dirs.home_dir()))
+}
+
+fn saved_status(store: &Store, id: &str, home: Option<&std::path::Path>) -> Status {
+    let Ok(saved) = store.read() else {
+        return Status::default();
+    };
+    if let Some(account) = saved.get(id) {
+        if current(account).is_some() || renewal_key(account).is_some() {
+            return Status {
+                logged_in: true,
+                source: "Signed in here".into(),
+            };
+        }
+        return Status::default();
     }
-    if store.cli_state(id).is_some() { return Status { logged_in: true, source: "upstream CLI".into() }; }
+    if id == "claude-code"
+        && home.is_some_and(|dir| dir.join(".claude/.credentials.json").is_file())
+    {
+        return Status {
+            logged_in: true,
+            source: "Claude Code".into(),
+        };
+    }
+    if store.cli_state(id).as_ref().and_then(current).is_some() {
+        return Status {
+            logged_in: true,
+            source: "upstream CLI".into(),
+        };
+    }
     Status::default()
 }
 pub fn disconnect(id: &str) -> Result<bool> { Store::live()?.edit(|store| Ok(store.remove(id).is_some())) }
@@ -354,8 +393,19 @@ fn jwt_exp(token: &str) -> Option<i64> {
 fn name(id: &str) -> &str { provider(id).map_or(id, |p| p.name) }
 /// The access token while it has more than two minutes left.
 fn current(state: &Value) -> Option<String> {
-    let expires = state["expires_at"].as_i64().or_else(|| state["access_token"].as_str().and_then(jwt_exp)).unwrap_or(i64::MAX);
-    (expires > now() + 120).then(|| state["access_token"].as_str().map(str::to_owned)).flatten()
+    let token = state["access_token"].as_str()?;
+    let expires = match state.get("expires_at") {
+        None | Some(Value::Null) => jwt_exp(token).unwrap_or(i64::MAX),
+        Some(Value::String(text)) => text.parse::<i64>().ok().or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(text).ok().map(|time| time.timestamp())
+        })?,
+        Some(value) => value.as_i64()?,
+    };
+    (current_expiry(expires, now()) && !token.trim().is_empty()).then(|| token.to_owned())
+}
+
+fn current_expiry(expires: i64, at: i64) -> bool {
+    expires > at + 120
 }
 
 /// A fresh access token for `id`, refreshing (and saving) it when near expiry.
@@ -429,14 +479,15 @@ where
         // The upstream CLI owns a grant it signed in with: refreshing it here would spend the CLI's
         // rotating refresh token and leave the CLI signed out, so only a current token is borrowed.
         let cli = store.cli_state(id).with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
-        let cli = if cli.get("tokens").is_some() { cli["tokens"].clone() } else { cli };
         let key = current(&cli).with_context(|| format!("The upstream CLI sign-in for {} has expired. Run the upstream CLI once to renew it, or sign in here in Settings › Accounts", name(id)))?;
         return Ok((key, None));
     };
     if let Some(token) = current(&state) { return Ok((token, Some(GrantVersion::read(&state)))); }
+    let owner = grant(&state);
     let _refreshing = store.refreshing().await?;
     // Another request may have renewed the session, or it was signed out, while this one waited.
     let state = store.read()?.get(id).cloned().with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
+    ensure!(grant(&state) == owner, "The sign-in changed while waiting to renew. Check the current account and retry.");
     if let Some(token) = current(&state) { return Ok((token, Some(GrantVersion::read(&state)))); }
     let renewed = refresh(id.to_owned(), state.clone()).await?;
     let (token, version) = replace_token(store, id, &state, renewed)?;
@@ -499,21 +550,125 @@ async fn refresh(id: &str, state: Value) -> Result<Value> {
     } else { token_state(&body, Some(&state), json!({})) }
 }
 
+// The CLI owns this file. An outstanding HTTP response must never replace
+// a newer sign-in or recreate credentials after the user signs out.
+fn qwen_current(state: &Value, at: i64) -> Option<&str> {
+    let expires_ms = state["expiry_date"].as_i64()?;
+    if !current_expiry(expires_ms / 1000, at) {
+        return None;
+    }
+    state["access_token"]
+        .as_str()
+        .filter(|token| !token.trim().is_empty())
+}
+
+fn renewal_key(state: &Value) -> Option<&str> {
+    state["refresh_token"]
+        .as_str()
+        .filter(|token| !token.trim().is_empty())
+}
+
+fn qwen_available(path: &std::path::Path) -> bool {
+    let Ok(data) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_slice::<Value>(&data) else {
+        return false;
+    };
+    qwen_current(&state, now()).is_some() || renewal_key(&state).is_some()
+}
+
 async fn qwen_token() -> Result<String> {
     let path = qwen_creds_path().context("No home directory")?;
-    let mut creds: Value = serde_json::from_slice(&std::fs::read(&path).context("Sign in with the Qwen CLI first (run `qwen` in the terminal)")?)?;
-    let expiry_ms = creds["expiry_date"].as_i64().unwrap_or(0);
-    if expiry_ms / 1000 > now() + 120 { return creds["access_token"].as_str().map(str::to_owned).context("Missing Qwen access token"); }
-    let refresh = creds["refresh_token"].as_str().context("The Qwen session expired. Run `qwen` to sign in again")?.to_owned();
-    let body: Value = client("qwen-oauth")?.post(QWEN_TOKEN_URL).header("Accept", "application/json").form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", QWEN_CLIENT_ID)])
-        .send().await.map_err(|error| crate::privacy::redacted_request_error("Qwen token refresh failed", error, &[refresh.as_str()]))?
-        .error_for_status().context("Qwen token refresh failed")?.json().await?;
-    let access = body["access_token"].as_str().context("Qwen returned no access token")?.to_owned();
-    creds["access_token"] = json!(access);
-    if let Some(r) = body["refresh_token"].as_str() { creds["refresh_token"] = json!(r); }
-    creds["expiry_date"] = json!((now() + body["expires_in"].as_i64().unwrap_or(3600)) * 1000);
-    std::fs::write(&path, serde_json::to_vec_pretty(&creds)?)?;
-    Ok(access)
+    qwen_token_from(&path, |refresh| async move {
+        client("qwen-oauth")?
+            .post(QWEN_TOKEN_URL)
+            .header("Accept", "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+                ("client_id", QWEN_CLIENT_ID),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                crate::privacy::redacted_request_error(
+                    "Qwen token refresh failed",
+                    error,
+                    &[refresh.as_str()],
+                )
+            })?
+            .error_for_status()
+            .context("Qwen token refresh failed")?
+            .json()
+            .await
+            .context("Qwen returned an invalid session")
+    })
+    .await
+}
+
+async fn qwen_token_from<F, Fut>(path: &std::path::Path, renew: F) -> Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    use std::io::Write;
+    const CHANGED: &str =
+        "The Qwen sign-in changed during renewal. Check the current account and retry.";
+    let file = path
+        .canonicalize()
+        .context("Sign in with the Qwen CLI first (run `qwen` in the terminal)")?;
+    let original = std::fs::read(&file)?;
+    let mut state: Value = serde_json::from_slice(&original)?;
+    if let Some(key) = qwen_current(&state, now()) {
+        return Ok(key.to_owned());
+    }
+
+    let refresh = renewal_key(&state)
+        .context("The Qwen session expired. Run `qwen` to sign in again")?
+        .to_owned();
+    let directory = file.parent().context("No Qwen credentials directory")?;
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".mercury-qwen-refresh.lock"))?;
+    let _guard = Store::wait_for_refresh(lock).await?;
+    let check = || -> Result<()> {
+        ensure!(
+            path.canonicalize().context(CHANGED)? == file
+                && std::fs::read(&file).context(CHANGED)? == original,
+            CHANGED
+        );
+        Ok(())
+    };
+    check()?;
+    let body = renew(refresh).await?;
+    let access = body["access_token"]
+        .as_str()
+        .filter(|token| !token.trim().is_empty())
+        .context("Qwen returned no access token")?;
+    let seconds = match body.get("expires_in") {
+        None => 3600,
+        Some(value) => value.as_i64().context("Invalid Qwen expiry")?,
+    };
+    ensure!(seconds > 0, "Qwen returned an expired session");
+    let expires = now()
+        .checked_add(seconds)
+        .and_then(|value| value.checked_mul(1000))
+        .context("Invalid Qwen expiry")?;
+    state["access_token"] = json!(access);
+    if let Some(next) = renewal_key(&body) {
+        state["refresh_token"] = json!(next);
+    }
+    state["expiry_date"] = json!(expires);
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(&serde_json::to_vec_pretty(&state)?)?;
+    staged.as_file().sync_all()?;
+    check()?;
+    staged.persist(&file)?;
+    Ok(access.to_owned())
 }
 
 /// Fill in a signed-in account's token for a chat pointed at its inference URL.
@@ -605,6 +760,302 @@ pub(super) mod tests {
             assert_eq!(renewed["access_token"], "fixture-renewed");
             assert_eq!(renewed["refresh_token"], "fixture-refresh");
         }).await;
+    }
+
+    #[test]
+    fn account_status_matches_current_external_credentials_and_never_changes_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let cli = dir.path().join("cli");
+        std::fs::create_dir(&cli).unwrap();
+        let show = || saved_status(&store, "xai-oauth", Some(dir.path()));
+        let claude = || saved_status(&store, "claude-code", Some(dir.path()));
+        assert_eq!(claude(), Status::default());
+        let external = dir.path().join(".claude");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(claude().source, "Claude Code");
+        let write = |grant: Value| {
+            std::fs::write(
+                cli.join("auth.json"),
+                json!({"providers":{"xai-oauth":grant}}).to_string(),
+            )
+            .unwrap();
+        };
+        assert_eq!(show(), Status::default());
+        write(json!({"access_token":"borrowed"}));
+        assert_eq!(
+            show(),
+            Status {
+                logged_in: true,
+                source: "upstream CLI".into()
+            }
+        );
+        write(json!({"tokens":{"access_token":"nested","expires_at":now()+1000}}));
+        assert_eq!(show().source, "upstream CLI");
+        for expires in [
+            (now() + 1000).to_string(),
+            "2099-05-01T13:00:00+03:00".into(),
+        ] {
+            write(json!({"tokens":{"access_token":"nested"},"expires_at":expires}));
+            assert_eq!(show().source, "upstream CLI");
+        }
+        write(json!({"tokens":{"access_token":"nested","expires_at":now()+1000},"expires_at":0}));
+        assert_eq!(show().source, "upstream CLI");
+        for invalid in [
+            json!({"access_token":"stale","expires_at":0,"refresh_token":"owned-by-cli"}),
+            json!({"access_token":" "}),
+            json!({"access_token":"outer","tokens":{"access_token":"stale","expires_at":0}}),
+            json!({"tokens":{"access_token":"stale"},"expires_at":0}),
+            json!({"tokens":{"access_token":"stale","expires_at":"0"}}),
+            json!({"access_token":"stale","expires_at":"2000-01-01T12:00:00Z"}),
+            json!({"access_token":"bad-date","expires_at":"invalid"}),
+            json!({"access_token":"bad-date","expires_at":true}),
+        ] {
+            write(invalid);
+            assert_eq!(show(), Status::default());
+        }
+        write(json!({"access_token":"borrowed"}));
+        store
+            .save("xai-oauth", json!({"access_token":"local"}))
+            .unwrap();
+        assert_eq!(
+            show(),
+            Status {
+                logged_in: true,
+                source: "Signed in here".into()
+            }
+        );
+        store
+            .save(
+                "xai-oauth",
+                json!({"access_token":"expired","expires_at":0}),
+            )
+            .unwrap();
+        assert_eq!(
+            show(),
+            Status::default(),
+            "an expired local grant still shadows the CLI"
+        );
+        store
+            .save(
+                "xai-oauth",
+                json!({"access_token":"expired","expires_at":0,"refresh_token":"renewable"}),
+            )
+            .unwrap();
+        assert_eq!(show().source, "Signed in here");
+        std::fs::write(&store.path, "unreadable").unwrap();
+        assert_eq!(show(), Status::default());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "unreadable");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_cannot_borrow_the_replacement_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "xai-oauth";
+        let expired = json!({"access_token":"old", "expires_at":0, "refresh_token":"first"});
+        for replacement in [renewed(), expired.clone()] {
+            store.save(id, expired.clone()).unwrap();
+            let busy = store.refreshing().await.unwrap();
+            let mut waiting = Box::pin(token_from(&store, id, |_, _| async {
+                panic!("the replacement sign-in must never be renewed by the old request")
+            }));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            // Even identical bearer bytes can belong to a new login.
+            store.save(id, replacement).unwrap();
+            let saved = store.read().unwrap();
+            drop(busy);
+            let error = waiting.await.unwrap_err();
+            assert!(error.to_string().contains("sign-in changed"));
+            assert_eq!(store.read().unwrap(), saved);
+        }
+        store.save(id, expired).unwrap();
+        let replacement = json!({"access_token":"current", "expires_at":now()+3600});
+        let late = token_from(&store, id, |_, _| {
+            store.save(id, replacement).unwrap();
+            async { Ok(renewed()) }
+        })
+        .await;
+        assert!(late.is_err());
+        assert_eq!(store.read().unwrap()[id]["access_token"], "current");
+    }
+
+    #[test]
+    fn qwen_expiry_uses_milliseconds_and_a_full_two_minute_margin() {
+        let at = 1_700_000_000;
+        let mut state = json!({"access_token":"token"});
+        assert_eq!(qwen_current(&state, at), None);
+        for (delta, expected) in [(119, None), (120, None), (121, Some("token"))] {
+            state["expiry_date"] = json!((at + delta) * 1_000);
+            assert_eq!(qwen_current(&state, at), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qwen_refresh_cannot_follow_a_retargeted_cli_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("initial");
+        let replacement = dir.path().join("new");
+        let path = dir.path().join("oauth_creds.json");
+        let initial = old_qwen_session().to_string();
+        std::fs::write(&original, &initial).unwrap();
+        std::fs::write(&replacement, &initial).unwrap();
+        symlink(&original, &path).unwrap();
+        let result = qwen_token_from(&path, |_| {
+            std::fs::remove_file(&path).unwrap();
+            symlink(&replacement, &path).unwrap();
+            async { Ok(json!({"access_token":"late"})) }
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("sign-in changed"));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), initial);
+        assert_eq!(std::fs::read_to_string(&replacement).unwrap(), initial);
+        assert_eq!(std::fs::read_link(&path).unwrap(), replacement);
+    }
+
+    fn old_qwen_session() -> Value {
+        json!({"access_token":"old-access","refresh_token":"old-rotation","expiry_date":0,"extra":{"region":"test"}})
+    }
+
+    #[tokio::test]
+    async fn qwen_status_checks_the_grant_without_renewing_or_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_creds.json");
+        QWEN_FIXTURE
+            .scope(path.clone(), async {
+                let query = || status("qwen-oauth");
+                assert!(!query().logged_in);
+                std::fs::write(&path, "{bad").unwrap();
+                assert!(!query().logged_in);
+                for (grant, connected) in [
+                    (
+                        json!({"access_token":"valid","expiry_date":(now()+3600)*1000}),
+                        true,
+                    ),
+                    (old_qwen_session(), true),
+                    (
+                        json!({"access_token":"valid","expiry_date":(now()+120)*1000}),
+                        false,
+                    ),
+                    (
+                        json!({"access_token":" ","expiry_date":(now()+3600)*1000}),
+                        false,
+                    ),
+                    (
+                        json!({"access_token":"old","expiry_date":1,"refresh_token":" "}),
+                        false,
+                    ),
+                ] {
+                    std::fs::write(&path, grant.to_string()).unwrap();
+                    let observed = query();
+                    assert_eq!(observed.logged_in, connected);
+                    assert_eq!(observed.source, if connected { "Qwen CLI" } else { "" });
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), grant.to_string());
+                }
+            })
+            .await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_renewal_cannot_overwrite_a_new_qwen_login_or_restore_a_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_creds.json");
+        for replacement in [
+            Some(json!({"access_token":"other","refresh_token":"different"})),
+            None,
+        ] {
+            std::fs::write(&path, old_qwen_session().to_string()).unwrap();
+            let result = qwen_token_from(&path, |key| {
+                assert_eq!(key, "old-rotation");
+                match &replacement {
+                    Some(grant) => std::fs::write(&path, grant.to_string()).unwrap(),
+                    None => std::fs::remove_file(&path).unwrap(),
+                }
+                async { Ok(json!({"access_token":"late","refresh_token":"stale"})) }
+            })
+            .await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sign-in changed"));
+            assert!(!error.contains("old-rotation"));
+            assert_eq!(
+                std::fs::read_to_string(&path).ok(),
+                replacement.map(|v| v.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_refresh_rotates_once_and_retains_cli_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_creds.json");
+        std::fs::write(&path, old_qwen_session().to_string()).unwrap();
+        let (send, received) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Box::pin(qwen_token_from(&path, |key| async move {
+            assert_eq!(key, "old-rotation");
+            received.await.unwrap();
+            Ok(json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3700}))
+        }));
+        let never = |_: String| async { panic!("a rotating credential must be consumed once") };
+        let mut second = Box::pin(qwen_token_from(&path, never));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let start = now();
+        send.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), "fresh");
+        assert!(
+            second
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("sign-in changed")
+        );
+        assert_eq!(qwen_token_from(&path, never).await.unwrap(), "fresh");
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["extra"], old_qwen_session()["extra"]);
+        assert_eq!(stored["refresh_token"], "rotated");
+        let expires = stored["expiry_date"].as_i64().unwrap();
+        assert!(((start + 3700) * 1000..=(now() + 3700) * 1000).contains(&expires));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_qwen_renewal_leaves_the_cli_session_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth_creds.json");
+        let initial = old_qwen_session().to_string();
+        std::fs::write(&path, &initial).unwrap();
+        for reply in [
+            json!({"access_token":" "}),
+            json!({"access_token":"unused","expires_in":0}),
+            json!({"access_token":"unused","expires_in":i64::MAX}),
+            json!({"access_token":"unused","expires_in":"invalid"}),
+        ] {
+            assert!(
+                qwen_token_from(&path, |_| async { Ok(reply) })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        }
+        let read = qwen_token_from(&path, |_| async {
+            Ok(json!({"access_token":"new","refresh_token":""}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, "new");
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["refresh_token"], "old-rotation");
     }
 
     #[tokio::test]
