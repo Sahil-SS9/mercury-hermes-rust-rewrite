@@ -939,23 +939,32 @@ fn market_row_shown(plugin: &Plugin, installed: bool, installed_only: bool) -> b
     if installed_only { installed } else { !installed || !plugin.default }
 }
 
+fn visible_plugins(state: &State) -> impl Iterator<Item = &Plugin> {
+    state.plugin_catalog.iter().filter(|plugin| {
+        let installed = state.plugins_installed.iter().any(|record| record.name == plugin.name);
+        market_row_shown(plugin, installed, state.plugins_installed_only)
+    })
+}
+
+fn plugin_categories(state: &State, stock: bool) -> Vec<Facet> {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for plugin in visible_plugins(state) { *counts.entry(&plugin.category).or_default() += 1; }
+    if stock { *counts.entry("Memory").or_default() += 1; }
+    std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect()
+}
+
 fn plugins(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
-    let shown = |plugin: &Plugin| market_row_shown(plugin, installed(&plugin.name).is_some(), state.plugins_installed_only);
-    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-    for plugin in state.plugin_catalog.iter().filter(|plugin| shown(plugin)) { *counts.entry(&plugin.category).or_default() += 1; }
     let stock = mercury_gateway::stock_plugins::has_memory_plugin();
-    if stock { *counts.entry("Memory").or_default() += 1; }
-    let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
+    let options = plugin_categories(state, stock);
     // Hiding the last default in a category removes that option. Use the
     // visible selection for both the picker and the grid until it returns.
     let selected = options.iter().find(|f| f.value == state.plugin_category)
         .or_else(|| options.first()).cloned();
     let category = selected.as_ref().and_then(|facet| facet.value.as_deref());
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
-    let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| shown(plugin)
-        && category.is_none_or(|c| plugin.category == c)
+    let rows: Vec<&Plugin> = visible_plugins(state).filter(|plugin| category.is_none_or(|c| plugin.category == c)
         && terms.iter().all(|t| plugin.name.to_lowercase().contains(t) || plugin.description.to_lowercase().contains(t))).collect();
     let show_reliquary = stock
         && category.is_none_or(|category| category == "Memory")
@@ -1230,6 +1239,48 @@ mod catalog_tests {
             sha: sha.to_string().repeat(40), subdir: String::new(),
         };
         Plugin { name: name.into(), description: description.into(), category: "tools".into(), url: String::new(), platforms: vec![], default: false, entry }
+    }
+
+    #[test]
+    fn category_labels_count_only_the_rows_visible_in_the_current_view() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let mut bundled = row("bundled", 'a', "Bundled");
+            bundled.default = true;
+            app.capabilities.plugin_catalog = vec![bundled, row("one", 'b', "One"), row("two", 'c', "Two")];
+            app.capabilities.plugins_installed = vec![mercury_engine::plugins::Installed {
+                name: "bundled".into(), sha: 'a'.to_string().repeat(40), enabled: true, ..Default::default()
+            }];
+            let labels = |app: &Mercury| plugin_categories(&app.capabilities, true).into_iter()
+                .map(|category| category.to_string()).collect::<Vec<_>>();
+            assert_eq!(labels(&app), ["All categories", "Memory · 1", "tools · 2"]);
+            let without_stock = plugin_categories(&app.capabilities, false).into_iter()
+                .map(|category| category.to_string()).collect::<Vec<_>>();
+            assert_eq!(without_stock, ["All categories", "tools · 2"]);
+            let _ = update(&mut app, Action::PluginsInstalledOnly(true));
+            assert_eq!(labels(&app), ["All categories", "Memory · 1", "tools · 1"]);
+        });
+    }
+
+    #[cfg(feature = "reliquary")]
+    #[test]
+    fn stock_memory_card_requires_both_the_selected_category_and_search_terms() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            assert!(mercury_gateway::stock_plugins::has_memory_plugin());
+            app.capabilities.plugin_catalog = vec![row("one", 'b', "One")];
+            app.capabilities.plugins_installed.clear();
+            let shown = |app: &Mercury| crate::interaction_tests::element_texts(plugins(app))
+                .iter().any(|line| line == "Reliquary");
+            app.capabilities.search = "Reliquary".into();
+            let _ = update(&mut app, Action::PluginCategory(facet("Memory", 1)));
+            assert!(shown(&app));
+            let _ = update(&mut app, Action::PluginCategory(facet("tools", 1)));
+            assert!(!shown(&app));
+            let _ = update(&mut app, Action::PluginCategory(facet("Memory", 1)));
+            app.capabilities.search = "unrelated".into();
+            assert!(!shown(&app));
+        });
     }
 
     #[test]
