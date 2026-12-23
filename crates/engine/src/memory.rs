@@ -441,6 +441,11 @@ impl MemoryStore {
                         operation.old_text
                     )));
                 }
+                if count == 0 {
+                    return Err(Failure::new(
+                        "No exact match for old_text in the selected entry. Copy the exact span from the current entry, including spaces, line breaks and punctuation, then retry.".to_owned()
+                    ));
+                }
                 let updated = previous.replacen(&operation.old_text, &operation.content, 1);
                 if updated == previous {
                     return Err(Failure::new(format!(

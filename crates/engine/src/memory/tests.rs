@@ -119,6 +119,32 @@ fn patch_rejects_overlapping_repeats_empty_spans_and_no_ops() {
 }
 
 #[test]
+fn an_approximate_patch_explains_literal_retry() {
+    for batch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(dir.path());
+        add(&mut store, "memory", "Use tea\n  time today");
+        let patch = |store: &mut MemoryStore, old: &str, new: &str| {
+            let args = if batch {
+                json!({"target":"memory","operations":[{"action":"patch","old_text":old,"content":new}]})
+            } else {
+                json!({"target":"memory","action":"patch","old_text":old,"content":new})
+            };
+            call(store, args)
+        };
+        let before = fs::read(dir.path().join("MEMORY.md")).unwrap();
+        let miss = patch(&mut store, "tea time", "coffee");
+        let error = miss["error"].as_str().unwrap();
+        assert_eq!(miss["success"], false);
+        assert!(error.contains("exact") && error.contains("old_text"), "{error}");
+        assert!(patch(&mut store, "today", "today")["error"].as_str().unwrap().contains("no-op"));
+        assert_eq!(fs::read(dir.path().join("MEMORY.md")).unwrap(), before);
+        assert_eq!(patch(&mut store, "tea\n  time", "coffee")["success"], true);
+        assert_eq!(store.entries("memory").unwrap(), vec!["Use coffee today"]);
+    }
+}
+
+#[test]
 fn patch_span_whitespace_is_never_stripped() {
     for (entry, old, new, expected) in [
         (
