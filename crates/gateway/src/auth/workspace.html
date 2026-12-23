@@ -154,6 +154,19 @@ function withProfile(path, profile = activeProfile) {
   if (!profile) return path;
   return path + (path.includes('?') ? '&' : '?') + 'profile=' + encodeURIComponent(profile);
 }
+function adoptFallbackDrafts(profile) {
+  if (!profile) return;
+  for (const [key, chat] of [...drafts]) {
+    if (chat.profile !== '') continue;
+    const target = draftKey(profile, chat.id);
+    if (drafts.has(target)) continue;
+    drafts.delete(key);
+    chat.profile = profile;
+    if (chat.run) chat.run.profile = profile;
+    drafts.set(target, chat);
+    if (selected?.state === chat) selected.profile = profile;
+  }
+}
 async function loadProfiles() {
   const generation = revision;
   profilesReady = false;
@@ -167,10 +180,12 @@ async function loadProfiles() {
       const data = await response.json();
       if (generation !== revision) return false;
       const rows = Array.isArray(data?.profiles) ? data.profiles.filter(profile => profile && typeof profile.name === 'string' && profile.name) : [];
+      const provisional = activeProfile;
       profiles = rows;
       if (!profiles.some(profile => profile.name === activeProfile)) {
         activeProfile = (profiles.find(profile => profile.is_default) || profiles[0])?.name || '';
       }
+      if (!provisional && activeProfile) adoptFallbackDrafts(activeProfile);
       const select = el('profile');
       select.replaceChildren(...profiles.map(profile => {
         const option = document.createElement('option');
@@ -695,7 +710,7 @@ function addChat(chat, first = false) {
 async function list() {
   const generation = revision;
   const profile = activeProfile;
-  if (offset === 0 && el('inbox').open) refreshInbox();
+  if (offset === 0 && el('inbox').open && !inboxPending) refreshInbox();
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
@@ -839,9 +854,10 @@ routineForm.onsubmit = async event => {
     save.disabled = false;
   }
 };
-let inboxRevision = 0, activeResult, visible = 50;
+let inboxRevision = 0, activeResult, visible = 50, inboxPending = false;
 function clearInbox() {
   ++inboxRevision;
+  inboxPending = false;
   activeResult = null;
   visible = 50;
   el('results').replaceChildren();
@@ -932,6 +948,7 @@ function showResult(item) {
 }
 async function refreshInbox(mark, more = false) {
   const version = ++inboxRevision;
+  inboxPending = true;
   const notice = el('inbox-notice');
   notice.textContent = 'Loading Inbox…';
   const wanted = more ? visible + 50 : visible;
@@ -968,9 +985,11 @@ async function refreshInbox(mark, more = false) {
     if (mark) el('result').querySelector('h2')?.focus();
   } catch {
     if (version === inboxRevision) notice.textContent = 'Inbox unavailable. Try Refresh Inbox.';
+  } finally {
+    if (version === inboxRevision) inboxPending = false;
   }
 }
-el('inbox').ontoggle = () => { if (el('inbox').open) refreshInbox(); };
+el('inbox').ontoggle = () => { if (el('inbox').open && !inboxPending) refreshInbox(); };
 el('refresh-inbox').onclick = () => refreshInbox();
 el('older-results').onclick = () => refreshInbox(null, true);
 el('logout').onsubmit = () => { reset(); clearRoutine(); };

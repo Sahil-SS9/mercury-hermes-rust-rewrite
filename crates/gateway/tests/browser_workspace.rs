@@ -460,6 +460,7 @@ struct RegressionStore {
     identity_delay_ms: u64,
     member: bool,
     profiles_unavailable: bool,
+    profiles_unavailable_responses: usize,
     completion_order: Vec<&'static str>,
 }
 
@@ -486,8 +487,13 @@ fn upload_filename(body: &str) -> String {
 
 async fn regression_profiles(State(state): State<Regression>) -> Response {
     let (delay, unavailable) = {
-        let store = state.lock().unwrap();
-        (store.profiles_delay_ms, store.profiles_unavailable)
+        let mut store = state.lock().unwrap();
+        let unavailable = store.profiles_unavailable;
+        let one_shot = store.profiles_unavailable_responses > 0;
+        if one_shot {
+            store.profiles_unavailable_responses -= 1;
+        }
+        (store.profiles_delay_ms, unavailable || one_shot)
     };
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -1058,4 +1064,60 @@ async fn browser_workspace_profile_listing_unavailable_keeps_default_chat_fallba
     assert_eq!(store.submissions[0].profile, "");
     assert_eq!(store.submissions[0].body["text"], "fallback draft");
     assert!(store.profile_queries.iter().all(|profile| profile.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_recovers_fallback_draft_and_retry_id_after_profile_503() {
+    let state = Regression::default();
+    {
+        let mut store = state.lock().unwrap();
+        store.profiles_unavailable_responses = 1;
+        store.fail_submissions.push(1);
+    }
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('fallback list', () => profilesReady && activeProfile === '' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('fallback loaded', () => selected?.state && !selected.loading);
+      if (selected.state.profile !== '') throw Error('fallback draft not bound to provisional profile');
+      type('fallback retry');
+      el('send').click();
+      await wait('unconfirmed', () => selected.state.notice.includes('unconfirmed') && !selected.state.sending);
+      if (el('send').textContent !== 'Retry' || !selected.state.retry?.submission_id) throw Error('retry not kept in fallback');
+      el('refresh').click();
+      await wait('profiles recovered', () => profilesReady && profiles.length === 2 && activeProfile === 'alpha' && known.has('shared-chat'));
+      el('profile').value = 'beta';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('beta list', () => activeProfile === 'beta' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('beta loaded', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== '' || el('send').textContent !== 'Send') throw Error('fallback draft leaked to beta');
+      el('profile').value = 'alpha';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('alpha list', () => activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha loaded', () => selected?.state && !selected.loading);
+      if (selected.state.profile !== 'alpha') throw Error('fallback draft did not adopt the confirmed default profile');
+      if (el('prompt').value !== 'fallback retry') throw Error('stored draft text lost after profile recovery');
+      if (el('send').textContent !== 'Retry' || !selected.state.retry?.submission_id) throw Error('retry identity lost after profile recovery');
+      el('send').click();
+      await wait('accepted', () => el('receipt').textContent.includes('accepted-2') && !selected.state.sending);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.profile_queries[0], "");
+    assert_eq!(store.submissions.len(), 2);
+    assert_eq!(store.submissions[0].profile, "");
+    assert_eq!(store.submissions[1].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "fallback retry");
+    assert_eq!(store.submissions[1].body["text"], "fallback retry");
+    let first_id = store.submissions[0].body["submission_id"].as_str().unwrap();
+    let second_id = store.submissions[1].body["submission_id"].as_str().unwrap();
+    assert!(!first_id.is_empty());
+    assert_eq!(first_id, second_id);
 }
