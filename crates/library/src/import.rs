@@ -176,6 +176,19 @@ impl UpstreamHistory {
         &self.database
     }
 
+    /// Files to protect before opening an import destination. A committed chat
+    /// may still live only in the WAL. Use the same resolved path as the snapshot.
+    pub fn source_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = vec![self.database.clone()];
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = sidecar(&self.database, suffix);
+            if path.try_exists()? {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
     /// All physical session rows, newest first. Compression segments are combined
     /// when imported; archived/hidden rows remain labeled for the caller's picker.
     pub fn sessions(&self) -> Result<Vec<UpstreamSession>> {

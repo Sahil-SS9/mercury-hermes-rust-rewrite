@@ -158,7 +158,7 @@ mercury gateway import-sessions --all "/path/to/state.db" --project PROJECT_ID
 
 Omit `--data-dir` to use the current local profile. New copies go into the specified existing project or into chats without a workspace. The command leaves existing copies and the active chat alone. See the [snapshot and conversion limits](../library/README.md#manual-hermes-import).
 
-Keep the source separate from the destination profile’s `mercury.db`, its SQLite sidecars (`-wal`, `-shm`, `-journal`) and its setup lock (`.setup`). The importer checks file identities before opening the destination, including hard links and other aliases. A separate file such as `mercury.db-wal.backup` is safe to select. If a destination folder does not exist yet, give its direct path without `..`.
+Keep the source and its SQLite sidecars (`-wal`, `-shm`, `-journal`) separate from the destination profile’s `mercury.db`, its sidecars and its setup lock (`.setup`). The importer checks file identities before opening the destination, including hard links and other aliases. This protects committed conversations that exist only in the source WAL. A separate file such as `mercury.db-wal.backup` is safe to select. If a destination folder does not exist yet, give its direct path without `..`.
 
 With `--json` a completed batch prints `imported`, `already_imported`, `failed`, `first_failure` and `warnings`. Any failed conversation makes the command exit nonzero after printing the report. Fix the source or destination problem and repeat the command to retry. An unreadable database fails before the batch begins.
 

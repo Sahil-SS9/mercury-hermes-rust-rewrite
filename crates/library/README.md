@@ -204,9 +204,10 @@ times. Active rollback journals are rejected. SQLite opens only the disposable
 snapshot in read-only/query-only mode with trusted schema disabled. The source
 database, WAL, and shared-memory file are not written or migrated.
 
-Before opening the destination, the import CLI checks the source against each
-existing file in `mercury_engine::db::LIVE_DATABASE_FILES`. This protects histories that
-share a file with the database, a SQLite sidecar or the setup lock, even when
+Before opening the destination, the import CLI checks every file returned by
+`UpstreamHistory::source_files` against the existing files in
+`mercury_engine::db::LIVE_DATABASE_FILES`. This protects the main file, WAL,
+shared memory and rollback journal from aliases at the destination, even when
 the destination has no main database yet.
 
 The native copy supports text conversation and recorded tool transcripts.

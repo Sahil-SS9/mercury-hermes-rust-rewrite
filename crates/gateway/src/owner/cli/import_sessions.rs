@@ -42,7 +42,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     Ok(Some(options))
 }
 
-fn check_destination(source: &Path, root: &Path) -> Result<()> {
+fn check_destination(history: &UpstreamHistory, root: &Path) -> Result<()> {
     // Creating a missing directory can make `missing/..` resolve to an existing
     // profile. Refuse ambiguous roots before Library::open creates anything.
     ensure!(
@@ -50,16 +50,19 @@ fn check_destination(source: &Path, root: &Path) -> Result<()> {
         "Use a resolved destination directory without missing components before '..'"
     );
     // SQLite can touch a sidecar even on the first open of a new database.
+    let sources = history.source_files()?;
     for name in mercury_engine::db::LIVE_DATABASE_FILES {
         let destination = root.join(name);
         if !destination.try_exists()? {
             continue;
         }
-        ensure!(
-            !same_file::is_same_file(source, &destination)
-                .context("Could not compare the history file and destination database files")?,
-            "The history file must be separate from the destination profile's {name}"
-        );
+        for source in &sources {
+            ensure!(
+                !same_file::is_same_file(source, &destination)
+                    .context("Could not compare the source and destination database files")?,
+                "The history and its sidecars must be separate from the destination profile's {name}"
+            );
+        }
     }
     Ok(())
 }
@@ -77,7 +80,7 @@ fn execute(options: Options) -> Result<BatchImportReport> {
         Some(root) => root,
         None => existing_dir()?,
     };
-    check_destination(history.database(), &root)?;
+    check_destination(&history, &root)?;
     let library = Library::open(root)?;
     if let Some(id) = &options.project {
         ensure!(
@@ -227,6 +230,83 @@ mod tests {
                 assert_eq!(std::fs::read(&alias).unwrap(), original);
                 assert!(!root.join(mercury_engine::db::FILE).exists());
             }
+        }
+    }
+
+    #[test]
+    fn a_committed_session_in_the_source_wal_survives_a_destination_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let writer = Connection::open(root.join("live.db")).unwrap();
+        writer
+            .execute_batch(
+                "
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+            PRAGMA wal_checkpoint(TRUNCATE);
+            BEGIN;
+            INSERT INTO sessions VALUES ('wal-only','cli',1);
+            INSERT INTO messages VALUES (1,'wal-only','user','committed in WAL');
+            COMMIT;
+        ",
+            )
+            .unwrap();
+
+        // Copy before closing the writer, which would checkpoint the pending pages.
+        let source = root.join("state.db");
+        let wal = root.join("state.db-wal");
+        std::fs::copy(root.join("live.db"), &source).unwrap();
+        assert!(
+            UpstreamHistory::open(&source)
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::copy(root.join("live.db-wal"), &wal).unwrap();
+        drop(writer);
+        let main_bytes = std::fs::read(&source).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        let alias = root.join("mercury.db-shm");
+        std::fs::hard_link(&wal, &alias).unwrap();
+
+        let error = import(&source, root)
+            .err()
+            .expect("must reject the WAL alias");
+        assert!(error.to_string().contains("mercury.db-shm"), "{error:#}");
+        assert!(!root.join(mercury_engine::db::FILE).exists());
+        assert_eq!(std::fs::read(&source).unwrap(), main_bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+        assert_eq!(std::fs::read(&alias).unwrap(), wal_bytes);
+        let reopened = UpstreamHistory::open(&source).unwrap();
+        assert_eq!(
+            reopened.read_session("wal-only").unwrap().messages[0].content,
+            "committed in WAL"
+        );
+        let report = import(&source, &root.join("separate")).unwrap();
+        assert_eq!((report.imported, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+    }
+
+    #[test]
+    fn source_shared_memory_and_inactive_journal_are_protected_too() {
+        for suffix in ["-shm", "-journal"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let source = root.join("history");
+            write_history(&source);
+            let companion = root.join(format!("history{suffix}"));
+            let original = [0_u8; 32];
+            std::fs::write(&companion, original).unwrap();
+            std::fs::hard_link(&companion, root.join("mercury.db-wal")).unwrap();
+            let error = import(&source, root)
+                .err()
+                .expect("must reject a sidecar alias");
+            assert!(error.to_string().contains("mercury.db-wal"), "{error:#}");
+            assert_eq!(std::fs::read(&companion).unwrap(), original);
+            assert!(!root.join(mercury_engine::db::FILE).exists());
         }
     }
 
