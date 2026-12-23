@@ -140,6 +140,24 @@ fn the_composer_model_picker_stays_in_hud() {
 }
 
 #[test]
+fn the_model_picker_batches_background_text_until_dismissed() {
+    use stream_pacing::Mode;
+    interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        app.screen = Screen::Chat;
+        let _ = app.update_synced(Message::Models(models::Action::Open));
+        assert!(app.models.picker);
+        assert_eq!(*app.stream_mode.borrow(), Mode::Hidden);
+        app.voice.conversation = true;
+        assert_eq!(app.stream_pacing_mode(), Mode::LiveVoice);
+        app.voice.conversation = false;
+        let _ = app.update_synced(Message::Models(models::Action::Close));
+        assert_eq!(*app.stream_mode.borrow(), Mode::Visible);
+    });
+}
+
+#[test]
 fn settings_from_the_app_window_leave_the_floating_chat_closed() {
     interaction_tests::isolated_ui_test(|| {
         let (mut app, boot) = Mercury::new();

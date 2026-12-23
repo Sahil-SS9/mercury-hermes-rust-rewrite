@@ -1,6 +1,7 @@
 mod admin;
 mod chat;
 mod client;
+mod import_sessions;
 mod operator;
 mod skills;
 mod profile;
@@ -83,6 +84,10 @@ fn help(language: Language) -> String {
         "mercury-gateway profile --help",
         language.select(" for profile distributions.", "", ""),
         "\n",
+        language.select("Use ", "批量导入会话：", "批次匯入會話："),
+        "mercury-gateway import-sessions --help",
+        language.select(" to copy local conversations.", "", ""),
+        "\n",
         language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
         "mercury-gateway gateway telegram --help",
         language.select(" for headless Telegram.", "", ""),
@@ -111,6 +116,7 @@ fn help(language: Language) -> String {
 #[derive(Clone, Copy)]
 enum Module {
     Client,
+    ImportSessions,
     Password,
     Skills,
     Profile,
@@ -121,6 +127,7 @@ impl Module {
     fn parse(argument: &str) -> Option<Self> {
         match argument {
             "client" => Some(Self::Client),
+            "import-sessions" => Some(Self::ImportSessions),
             "password" => Some(Self::Password),
             "skills" => Some(Self::Skills),
             "profile" => Some(Self::Profile),
@@ -132,6 +139,7 @@ impl Module {
     async fn run(self, args: impl Iterator<Item = String>) -> Result<()> {
         match self {
             Self::Client => client::run(args).await,
+            Self::ImportSessions => import_sessions::run(args),
             Self::Password => password::run(args).await,
             Self::Skills => skills::run(args).await,
             Self::Profile => profile::run(args).await,

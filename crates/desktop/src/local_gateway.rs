@@ -14,6 +14,44 @@ use iced::{
 use serde_json::{Value, json};
 use std::{fmt, path::PathBuf, time::Duration};
 
+#[cfg(any(windows, test))]
+pub(super) fn attach_cli_console(
+    role: Option<&str>, action: Option<&std::ffi::OsStr>,
+    [missing_output, missing_error]: [bool; 2], attach: impl FnOnce(),
+) {
+    let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
+    if matches!(command, Some("status" | "drain" | "import-sessions" | "-h" | "--help" | "-V" | "--version"))
+        && missing_output && missing_error
+    {
+        attach();
+    }
+}
+
+#[test]
+fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
+    let attached = |role, action, output, error| {
+        let mut attached = false;
+        attach_cli_console(role, action, [output, error], || attached = true);
+        attached
+    };
+    for command in ["status", "drain", "import-sessions", "-h", "--help", "-V", "--version", "run", "host"] {
+        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = match command {
+                "status" | "drain" | "import-sessions" | "-h" | "--help" | "-V" | "--version" => missing_output && missing_error,
+                _ => false,
+            };
+            assert_eq!(
+                attached(Some("gateway"), Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
+                expected,
+                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
+            );
+        }
+    }
+    assert!(!attached(Some("gateway"), None, true, true));
+    assert!(attached(Some("--version"), None, true, true));
+    assert!(!attached(Some("--help"), None, false, true));
+}
+
 #[derive(Clone)]
 pub enum Action {
     Start,

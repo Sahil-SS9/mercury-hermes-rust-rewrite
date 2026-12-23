@@ -157,5 +157,64 @@ impl Mercury {
     }
 }
 
+// Route picker and composer imports through the currently selected local catalog.
+impl Mercury {
+    pub(super) fn import_blocker(&self) -> Option<&'static str> {
+        if !self.local_import_route() {
+            Some(tr("Open a local profile first"))
+        } else if self.running {
+            Some(tr("Finish the active response before importing a session."))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn update_import(&mut self, action: imports::Message) -> Task<Message> {
+        // A click can arrive after switching routes. Still accept completions
+        // so a copy already in flight can clear its busy state.
+        if matches!(
+            action,
+            imports::Message::Import(_) | imports::Message::OpenImported
+        ) && let Some(reason) = self.import_blocker()
+        {
+            self.note(reason);
+            return Task::none();
+        }
+        let finished = matches!(action, imports::Message::Imported(_));
+        let project = self.project.as_ref().map(|p| p.id.clone());
+        let (task, selected) = self.imports.update(action, self.library.clone(), project);
+        if finished && self.local_import_route() {
+            self.refresh_sessions();
+        }
+        if let Some(selected) = selected {
+            self.open_chat(selected);
+        }
+        task.map(Message::Import)
+    }
+
+    pub(super) fn import_from_composer(&mut self, path: &str) -> Task<Message> {
+        if let Some(reason) = self.import_blocker() {
+            self.note(reason);
+            return Task::none();
+        }
+        if self.imports.busy() || self.slash.history_busy == Some(self.run_id) {
+            self.note(tr("Wait for the chat history update to finish."));
+            return Task::none();
+        }
+        if self.draft_files.pending > 0 || !self.draft_files.files.is_empty() {
+            self.note(tr("Remove attachments before importing sessions."));
+            return Task::none();
+        }
+        self.composer = text_editor::Content::new();
+        let _ = self.save_draft();
+        self.slash.reset_picker();
+        let open = self.update(Message::Navigate(Screen::Import));
+        let copy = self.update_import(imports::Message::Import(imports::Selection::File(
+            path.to_owned(),
+        )));
+        Task::batch([open, copy])
+    }
+}
+
 #[cfg(test)]
 mod tests;

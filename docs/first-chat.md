@@ -31,7 +31,7 @@ The interface language does not select a model region or change where your messa
 
 Long chats open at the latest exchange. Select **Show earlier messages** at the top to read back through the chat. **Show newer messages** moves forward a page and **Jump to latest** returns to the live reply. The window keeps a small section on screen while the full conversation stays saved.
 
-You can choose a different model or reasoning effort during a reply for your next message.
+You can choose a different model or reasoning effort during a reply for your next message. While the model picker is open, Mercury batches incoming text behind it to keep the menu responsive. Closing the picker restores the usual update rate. Live voice stays immediate.
 
 Opening the model picker puts the keyboard in its search field, so you can type to filter the list straight away.
 
@@ -84,6 +84,8 @@ OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace
 Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
 ## Find your chats
+
+To bring chats over from Hermes, open **Import sessions**, choose your `state.db` and select **Read history**. Use **Import all** or search and choose **Import matching**. See [Switch from Hermes](migrate-to-mercury.md) for the local chat command and what gets copied.
 
 Choose **Search chats** in the sidebar and type part of a chat title. Local search also matches session IDs and updates immediately. To search saved message text, use the native gateway’s [`session.search`](../crates/gateway/README.md#search-saved-session-history). On a hosted gateway, Mercury waits for a brief pause in typing and combines matching pages without repeating a chat. Select **Search chats** again to close the box and restore the list for your current archive filter.
 

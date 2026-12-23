@@ -121,6 +121,8 @@ pub(crate) mod fixture_host;
 #[cfg(test)]
 #[path = "interaction_tests/archive_restore_tests.rs"]
 mod archive_restore;
+#[path = "interaction_tests/import_tests.rs"]
+mod import_tests;
 #[path = "interaction_tests/remote_inbox_tests.rs"]
 mod remote_inbox;
 

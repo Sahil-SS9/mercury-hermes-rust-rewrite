@@ -4,6 +4,7 @@
 //! they are listed, but renamed and deleted from the Bots page.
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
+use mercury_engine::db::LIVE_DATABASE_FILES;
 use mercury_engine::profile_home::{DELETE_RECORD_PREFIX, is_named_home, lock_named_registries, lock_registry};
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
@@ -43,14 +44,6 @@ pub(crate) fn named_registry(home: &Path) -> Option<PathBuf> {
 fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
-
-const LIVE_DATABASE_FILES: [&str; 5] = [
-    mercury_engine::db::FILE,
-    "mercury.db-wal",
-    "mercury.db-shm",
-    "mercury.db-journal",
-    "mercury.db.setup",
-];
 
 fn omit_profile_archive_member(member: &Path) -> bool {
     // Managed enrollment is installation-local, as is the top-level migration store.
