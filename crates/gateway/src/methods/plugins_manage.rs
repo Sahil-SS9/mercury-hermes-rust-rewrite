@@ -190,6 +190,7 @@ fn plugins_manage_row(
             json!({"name": kind, "state": "unknown", "sentence": ""})
         }).collect::<Vec<_>>(),
         "installed_sha": plugin.sha,
+        "catalog_default": catalog.is_some_and(|row_entry| row_entry.default),
         "settings_schema": settings_schema,
     });
     if let Some(proof) = &plugin.provenance {
@@ -715,5 +716,28 @@ impl Shared {
                 "Unknown plugins.manage action: {other}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_row(default: bool) -> plugins::updates::Row {
+        plugins::updates::Row { name: "example".into(), default, ..Default::default() }
+    }
+
+    #[test]
+    fn a_hub_row_reports_whether_its_catalog_entry_is_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = plugins::Installed { name: "example".into(), ..Default::default() };
+        let provenance = plugins::ProvenanceStatus { state: plugins::ProvenanceState::Trusted, reason: None };
+
+        let shipped = plugins_manage_row(dir.path(), &plugin, &provenance, Some(&catalog_row(true)));
+        assert_eq!(shipped["catalog_default"], json!(true));
+        let ordinary = plugins_manage_row(dir.path(), &plugin, &provenance, Some(&catalog_row(false)));
+        assert_eq!(ordinary["catalog_default"], json!(false));
+        let unknown = plugins_manage_row(dir.path(), &plugin, &provenance, None);
+        assert_eq!(unknown["catalog_default"], json!(false), "an installed plugin outside the catalog is not a default");
     }
 }
