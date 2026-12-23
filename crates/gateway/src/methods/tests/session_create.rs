@@ -29,7 +29,7 @@ async fn desktop_surface_aliases_create_gui_sessions() {
     };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let peer = super::peer(true);
-    for source in ["webui", "desktop", "gui"] {
+    for (source, expected) in [("webui", "gui"), ("desktop", "gui"), ("gui", "gui"), ("cli", "cli")] {
         let created = gateway
             .shared
             .dispatch("session.create", &json!({"title":source,"source":source}), &peer)
@@ -41,8 +41,20 @@ async fn desktop_surface_aliases_create_gui_sessions() {
             .dispatch("session.info", &json!({"session_id":sid}), &peer)
             .await
             .unwrap();
-        assert_eq!(info["source"], "gui", "{source} creates a gui session");
+        assert_eq!(info["source"], expected, "source {source}");
     }
+    let mut legacy = super::peer(false);
+    legacy.canonical = false;
+    let request = json!({"request_id":"same-desktop-chat","title":"Retry"});
+    let first = gateway.shared.dispatch("session.create", &request, &legacy).await.unwrap();
+    let mut retry = request;
+    retry["source"] = json!("webui");
+    let second = gateway.shared.dispatch("session.create", &retry, &peer).await.unwrap();
+    assert!(first["session_id"].is_string());
+    assert_eq!(first["session_id"], second["session_id"]);
+    retry["source"] = json!("cli");
+    let conflict = gateway.shared.dispatch("session.create", &retry, &peer).await.unwrap_err();
+    assert_eq!(conflict.data["fields"], json!(["source"]));
     gateway.shutdown().await.unwrap();
 }
 
