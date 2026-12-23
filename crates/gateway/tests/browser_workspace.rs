@@ -435,3 +435,496 @@ async fn browser_member_sees_only_granted_chats_and_no_composers_or_approvals() 
     )
     .await;
 }
+
+struct Uploaded {
+    profile: String,
+    filename: String,
+    body: String,
+}
+
+struct Submitted {
+    profile: String,
+    body: Value,
+}
+
+#[derive(Default)]
+struct RegressionStore {
+    profile_queries: Vec<String>,
+    uploads: Vec<Uploaded>,
+    attachments: Vec<Value>,
+    submissions: Vec<Submitted>,
+    tickets: usize,
+    fail_submissions: Vec<usize>,
+    upload_delay_ms: u64,
+    profiles_delay_ms: u64,
+    identity_delay_ms: u64,
+    member: bool,
+    completion_order: Vec<&'static str>,
+}
+
+type Regression = Arc<Mutex<RegressionStore>>;
+
+fn query_param(uri: &OriginalUri, name: &str) -> String {
+    uri.0.query()
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| value.to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn upload_filename(body: &str) -> String {
+    body.split("filename=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_owned()
+}
+
+async fn regression_profiles(State(state): State<Regression>) -> Json<Value> {
+    let delay = state.lock().unwrap().profiles_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    state.lock().unwrap().completion_order.push("profiles");
+    Json(json!({"profiles":[
+        {"name":"alpha","is_default":true,"model":"model-alpha","provider":"provider-alpha","display_name":"Alpha"},
+        {"name":"beta","is_default":false,"model":"model-beta","provider":"provider-beta","display_name":"Beta"}
+    ]}))
+}
+
+async fn regression_identity(State(state): State<Regression>) -> Json<Value> {
+    let (delay, member) = {
+        let store = state.lock().unwrap();
+        (store.identity_delay_ms, store.member)
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    state.lock().unwrap().completion_order.push("identity");
+    if member {
+        Json(json!({"user_id":"reader","member_id":"member"}))
+    } else {
+        Json(json!({"user_id":"owner"}))
+    }
+}
+
+async fn regression_ticket(State(state): State<Regression>) -> Json<Value> {
+    let mut store = state.lock().unwrap();
+    store.tickets += 1;
+    Json(json!({"ticket":format!("fixture-{}", store.tickets)}))
+}
+
+async fn regression_upload(
+    State(state): State<Regression>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    body: String,
+) -> Json<Value> {
+    let profile = query_param(&uri, "profile");
+    let filename = upload_filename(&body);
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("multipart/form-data")
+    );
+    let delay = state.lock().unwrap().upload_delay_ms;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let size = body.len();
+    let mut store = state.lock().unwrap();
+    let path = format!(
+        "C:/fixture/uploads/{}-{profile}-{filename}",
+        store.uploads.len() + 1
+    );
+    store.uploads.push(Uploaded {
+        profile,
+        filename,
+        body,
+    });
+    Json(json!({"ok":true,"size":size,"path":path,
+        "staged_upload":{"install_id":"fixture-install","profile_home":"C:/fixture/home","path":path}}))
+}
+
+async fn regression_ws_upgrade(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    State(state): State<Regression>,
+) -> Response {
+    ws.protocols(["hermes-gateway-v1"])
+        .on_upgrade(move |socket| regression_ws_session(socket, state))
+}
+
+async fn regression_ws_session(mut socket: axum::extract::ws::WebSocket, state: Regression) {
+    use axum::extract::ws::Message;
+    let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready"}});
+    socket.send(Message::Text(ready.to_string().into())).await.unwrap();
+    let Some(Ok(Message::Text(data))) = socket.recv().await else { return };
+    let resume: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(resume["method"], "session.resume");
+    let session_id = resume["params"]["session_id"].as_str().unwrap().to_owned();
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","id":resume["id"],"result":{"session_id":session_id}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let Some(Ok(Message::Text(data))) = socket.recv().await else { return };
+    let attach: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(attach["method"], "file.attach");
+    assert_eq!(attach["params"]["session_id"], session_id);
+    let name = attach["params"]["name"].as_str().unwrap().to_owned();
+    let index = {
+        let mut store = state.lock().unwrap();
+        store.attachments.push(attach["params"].clone());
+        store.attachments.len()
+    };
+    let path = format!("C:/fixture/session/attachments/{index}/{name}");
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","id":attach["id"],"result":{
+                "attached":true,"uploaded":true,"name":name,
+                "path":path,"ref_text":format!("@file:{path}")}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    while let Some(Ok(_)) = socket.recv().await {}
+}
+
+async fn regression_sessions(State(state): State<Regression>, uri: OriginalUri) -> Json<Value> {
+    let profile = query_param(&uri, "profile");
+    state.lock().unwrap().profile_queries.push(profile);
+    Json(json!({"sessions":[{"id":"shared-chat","title":"Shared chat"}],"total":1}))
+}
+
+async fn regression_history(Path(id): Path<String>) -> Json<Value> {
+    Json(json!({"session_id":id,"messages":[],"pagination":{"has_more":false}}))
+}
+
+async fn regression_submit(
+    State(state): State<Regression>,
+    uri: OriginalUri,
+    Json(body): Json<Value>,
+) -> Response {
+    let profile = query_param(&uri, "profile");
+    let (count, fail) = {
+        let mut store = state.lock().unwrap();
+        store.submissions.push(Submitted {
+            profile,
+            body: body.clone(),
+        });
+        let count = store.submissions.len();
+        let fail = store.fail_submissions.contains(&count);
+        (count, fail)
+    };
+    if fail {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ref":{"session_id":"shared-chat"},
+            "admission_id":format!("accepted-{count}"),
+            "status":"terminal",
+            "outcome":"complete",
+            "result":{"text":"accepted"}
+        })),
+    )
+        .into_response()
+}
+
+async fn regression_run(Path((id, admission)): Path<(String, String)>) -> Json<Value> {
+    Json(json!({"receipt":{"status":"terminal","outcome":"complete","ref":{"session_id":id},
+        "admission_id":admission,"result":{"text":"accepted"}}}))
+}
+
+fn regression_routes(state: Regression) -> Router {
+    Router::new()
+        .route("/api/profiles", get(regression_profiles))
+        .route("/api/auth/me", get(regression_identity))
+        .route("/api/auth/ws-ticket", post(regression_ticket))
+        .route("/api/chat/file-upload", post(regression_upload))
+        .route("/api/ws", get(regression_ws_upgrade))
+        .route("/api/sessions", get(regression_sessions))
+        .route("/api/sessions/{id}/messages", get(regression_history))
+        .route("/api/sessions/{id}/runs", post(regression_submit))
+        .route("/api/sessions/{id}/runs/{admission}", get(regression_run))
+        .with_state(state)
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_keeps_same_id_drafts_and_staged_files_separate_per_profile() {
+    let state = Regression::default();
+    state.lock().unwrap().fail_submissions.push(1);
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      const choose = (name, content) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([content], name, {type:'text/plain'}));
+        el('file').files = transfer.files;
+        el('file').dispatchEvent(new Event('change'));
+      };
+      await wait('profiles', () => !el('profile-settings').hidden && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha loaded', () => selected?.state && !selected.loading);
+      type('alpha draft');
+      choose('alpha.txt', 'alpha file');
+      if (!el('pending').textContent.includes('alpha.txt')) throw Error('alpha attachment not listed');
+      el('send').click();
+      await wait('alpha unconfirmed', () => selected.state.notice.includes('unconfirmed') && !selected.state.sending);
+      if (!el('pending').textContent.includes('ready')) throw Error('alpha stage not ready');
+      el('profile').value = 'beta';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('beta list', () => activeProfile === 'beta' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('beta loaded', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== '' || el('pending').textContent) throw Error('alpha draft leaked into beta');
+      type('beta draft');
+      choose('beta.txt', 'beta file');
+      el('send').click();
+      await wait('beta accepted', () => el('receipt').textContent.includes('accepted-2') && !selected.state.sending);
+      el('profile').value = 'alpha';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('alpha list again', () => activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha draft restored', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== 'alpha draft' ||
+          !el('pending').textContent.includes('alpha.txt') ||
+          !el('pending').textContent.includes('ready')) throw Error('alpha draft lost');
+      el('send').click();
+      await wait('alpha accepted', () => el('receipt').textContent.includes('accepted-3') && !selected.state.sending);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.uploads.len(), 2);
+    assert_eq!(store.uploads[0].profile, "alpha");
+    assert_eq!(store.uploads[1].profile, "beta");
+    assert!(store.profile_queries.iter().any(|profile| profile == "alpha"));
+    assert!(store.profile_queries.iter().any(|profile| profile == "beta"));
+    assert_eq!(store.attachments.len(), 2);
+    assert_eq!(store.submissions.len(), 3);
+    assert_eq!(store.submissions[0].profile, "alpha");
+    assert_eq!(store.submissions[1].profile, "beta");
+    assert_eq!(store.submissions[2].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "alpha draft");
+    assert_eq!(store.submissions[1].body["text"], "beta draft");
+    assert_eq!(store.submissions[2].body["text"], "alpha draft");
+    assert_ne!(
+        store.submissions[0].body["attachments"][0]["path"],
+        store.submissions[1].body["attachments"][0]["path"]
+    );
+    assert_eq!(
+        store.submissions[2].body["attachments"][0]["path"],
+        store.submissions[0].body["attachments"][0]["path"]
+    );
+    assert_eq!(
+        store.submissions[2].body["submission_id"],
+        store.submissions[0].body["submission_id"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_profile_switch_during_upload_discards_stale_submission() {
+    let state = Regression::default();
+    state.lock().unwrap().upload_delay_ms = 600;
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('profiles', () => !el('profile-settings').hidden && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha loaded', () => selected?.state && !selected.loading);
+      type('alpha slow');
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(['slow-upload'], 'slow.txt', {type:'text/plain'}));
+      el('file').files = transfer.files;
+      el('file').dispatchEvent(new Event('change'));
+      el('send').click();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (!selected.state.sending) throw Error('upload did not start');
+      el('profile').value = 'beta';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('beta list', () => activeProfile === 'beta' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('beta loaded', () => selected?.state && !selected.loading);
+      type('beta draft during upload');
+      await new Promise(resolve => setTimeout(resolve, 900));
+      if (el('prompt').value !== 'beta draft during upload' || el('pending').textContent) throw Error('stale upload touched beta');
+      if (el('notice').textContent.includes('Sending')) throw Error('stale send notice');
+      el('profile').value = 'alpha';
+      el('profile').dispatchEvent(new Event('change'));
+      await wait('alpha again', () => activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('alpha draft back', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== 'alpha slow' || !el('pending').textContent.includes('slow.txt')) throw Error('alpha draft lost');
+      if (selected.state.sending) throw Error('stale send still marked as sending');
+      if (el('receipt').textContent) throw Error('stale send notice left behind');
+      el('send').click();
+      await wait('alpha accepted', () => el('receipt').textContent.includes('accepted-1') && !selected.state.sending);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.uploads.len(), 2);
+    assert!(store.uploads.iter().all(|upload| upload.profile == "alpha"));
+    assert_eq!(store.tickets, 1);
+    assert_eq!(store.attachments.len(), 1);
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "alpha slow");
+    assert_eq!(
+        store.submissions[0].body["attachments"],
+        json!([{"path":"C:/fixture/session/attachments/1/slow.txt"}])
+    );
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_retry_identity_tracks_staged_attachment_identity() {
+    let state = Regression::default();
+    state.lock().unwrap().fail_submissions.extend([1, 2]);
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      const choose = content => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([content], 'notes.txt', {type:'text/plain'}));
+        el('file').files = transfer.files;
+        el('file').dispatchEvent(new Event('change'));
+      };
+      await wait('profiles', () => !el('profile-settings').hidden && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      type('replace draft');
+      choose('first content');
+      if (!el('pending').textContent.includes('notes.txt')) throw Error('attachment not listed');
+      el('send').click();
+      await wait('first unconfirmed', () => selected.state.notice.includes('unconfirmed') && !selected.state.sending);
+      if (el('send').textContent !== 'Retry') throw Error('retry not offered');
+      el('send').click();
+      await wait('second unconfirmed', () => !selected.state.sending && selected.state.notice.includes('unconfirmed'));
+      if (el('send').textContent !== 'Retry') throw Error('retry not kept');
+      const remove = [...el('pending').querySelectorAll('button')].find(button => button.textContent === 'Remove');
+      if (!remove) throw Error('no remove button');
+      remove.click();
+      if (el('pending').textContent) throw Error('attachment not removed');
+      choose('replacement content');
+      el('send').click();
+      await wait('replacement accepted', () => el('receipt').textContent.includes('accepted-3') && !selected.state.sending);
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.uploads.len(), 2);
+    assert_eq!(store.uploads[0].filename, "notes.txt");
+    assert_eq!(store.uploads[1].filename, "notes.txt");
+    assert!(store.uploads[0].body.contains("first content"));
+    assert!(store.uploads[1].body.contains("replacement content"));
+    assert_eq!(store.attachments.len(), 2);
+    assert_eq!(store.tickets, 2);
+    assert_eq!(store.submissions.len(), 3);
+    let first = &store.submissions[0].body;
+    let second = &store.submissions[1].body;
+    let replacement = &store.submissions[2].body;
+    assert_eq!(first["text"], "replace draft");
+    assert_eq!(second["submission_id"], first["submission_id"]);
+    assert_eq!(second["attachments"], first["attachments"]);
+    assert_eq!(replacement["text"], "replace draft");
+    assert_ne!(
+        replacement["submission_id"],
+        first["submission_id"]
+    );
+    assert_ne!(
+        replacement["attachments"][0]["path"],
+        first["attachments"][0]["path"]
+    );
+}
+
+async fn exercise_picker_order(member: bool, profiles_first: bool) {
+    let state = Regression::default();
+    {
+        let mut store = state.lock().unwrap();
+        store.member = member;
+        if profiles_first {
+            store.identity_delay_ms = 300;
+        } else {
+            store.profiles_delay_ms = 300;
+        }
+    }
+    let checks = match (member, profiles_first) {
+        (true, true) => r#"
+      await wait('profiles first', () => profiles.length === 2);
+      if (!el('profile-settings').hidden) throw Error('member picker visible before identity');
+      await new Promise(resolve => setTimeout(resolve, 450));
+      if (canSend || !el('profile-settings').hidden || !el('compose').hidden || !el('new').hidden) throw Error('member picker visible');
+      if (!known.has('shared-chat')) throw Error('member list missing');
+        "#,
+        (true, false) => r#"
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (!el('profile-settings').hidden) throw Error('member picker visible before profiles');
+      await wait('profiles later', () => profiles.length === 2);
+      if (canSend || !el('profile-settings').hidden || !el('compose').hidden || !el('new').hidden) throw Error('member picker visible');
+      if (!known.has('shared-chat')) throw Error('member list missing');
+        "#,
+        (false, true) => r#"
+      await wait('profiles first', () => profiles.length === 2);
+      if (!el('profile-settings').hidden) throw Error('picker visible before identity');
+      await wait('identity later', () => !el('new').hidden);
+      if (el('profile-settings').hidden || activeProfile !== 'alpha') throw Error('owner picker missing');
+        "#,
+        (false, false) => r#"
+      await wait('identity first', () => !el('new').hidden);
+      if (!el('profile-settings').hidden) throw Error('picker visible before profiles');
+      await wait('profiles later', () => profiles.length === 2);
+      if (el('profile-settings').hidden || activeProfile !== 'alpha') throw Error('owner picker missing');
+        "#,
+    };
+    browser::run("", regression_routes(state.clone()), checks).await;
+    let store = state.lock().unwrap();
+    let expected = if profiles_first {
+        vec!["profiles", "identity"]
+    } else {
+        vec!["identity", "profiles"]
+    };
+    assert_eq!(store.completion_order, expected);
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_member_with_view_profile_hides_picker_when_profiles_respond_first() {
+    exercise_picker_order(true, true).await;
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_member_with_view_profile_hides_picker_when_identity_responds_first() {
+    exercise_picker_order(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_profile_picker_waits_for_identity_when_profiles_respond_first() {
+    exercise_picker_order(false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_profile_picker_waits_for_profiles_when_identity_responds_first() {
+    exercise_picker_order(false, false).await;
+}

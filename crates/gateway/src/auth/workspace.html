@@ -105,6 +105,12 @@ const known = new Map();
 let profiles = [], activeProfile = '';
 let creation, canSend = false;
 const drafts = new Map();
+function draftKey(profile, id) { return profile + '\n' + id; }
+function chatDraft(profile, id) {
+  const key = draftKey(profile, id);
+  if (!drafts.has(key)) drafts.set(key, {id, profile, text:'', attachments:[]});
+  return drafts.get(key);
+}
 function reset() {
   creation = null;
   canSend = false;
@@ -137,9 +143,12 @@ function updateProfileSummary() {
   const chosen = profiles.find(profile => profile.name === activeProfile);
   el('profile-summary').textContent = chosen ? [chosen.name, chosen.model, chosen.provider].filter(Boolean).join(' · ') : '';
 }
-function withProfile(path) {
-  if (!activeProfile) return path;
-  return path + (path.includes('?') ? '&' : '?') + 'profile=' + encodeURIComponent(activeProfile);
+function updateProfilePicker() {
+  el('profile-settings').hidden = !profiles.length || !canSend;
+}
+function withProfile(path, profile = activeProfile) {
+  if (!profile) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'profile=' + encodeURIComponent(profile);
 }
 async function loadProfiles() {
   const generation = revision;
@@ -161,7 +170,7 @@ async function loadProfiles() {
       return option;
     }));
     select.value = activeProfile;
-    el('profile-settings').hidden = !profiles.length;
+    updateProfilePicker();
     updateProfileSummary();
   } catch { /* The configured profile still serves when listing fails. */ }
 }
@@ -181,11 +190,15 @@ async function loadIdentity() {
     if (generation !== revision) return;
     canSend = !!identity.user_id && identity.member_id == null;
     el('new').hidden = !canSend;
+    updateProfilePicker();
     display();
   } catch { /* History is still available when identity lookup fails. */ }
 }
 function draftSignature(chat) {
-  return chat.text + '\n' + (chat.attachments || []).map(item => item.name).join('\n');
+  return JSON.stringify({
+    text:chat.text,
+    attachments:(chat.attachments || []).map(item => ({name:item.name, path:item.path || null}))
+  });
 }
 function display() {
   const chat = selected?.state;
@@ -213,20 +226,22 @@ function action(label, click) {
 el('new').onclick = async () => {
   if (!canSend || el('new').disabled) return;
   const previous = selected;
+  const profile = activeProfile, generation = revision;
+  const current = () => generation === revision;
   creation ??= crypto.randomUUID();
   const key = creation;
   el('new').disabled = true;
   try {
-    const chat = await read(withProfile(''), () => key === creation,
+    const chat = await read(withProfile('', profile), () => key === creation && current(),
       post({title:'New conversation'}, {'Idempotency-Key':key}));
-    if (key !== creation) return;
+    if (key !== creation || !current()) return;
     if (!chat.id) throw Error();
     creation = null;
     el('notice').textContent = '';
     const button = addChat(chat, true);
     if (previous === selected) { button.click(); el('prompt').focus(); }
   } catch {
-    if (key === creation) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
+    if (key === creation && current()) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
   } finally {
     el('new').disabled = false;
   }
@@ -258,14 +273,14 @@ function renderAttachments(chat) {
   }));
   el('file').disabled = !chat || !canSend || !!chat.sending || !!chat.run;
 }
-async function attachStaged(sessionId, name, staged) {
-  const ticketResponse = await fetch(base + withProfile('api/auth/ws-ticket'), {
+async function attachStaged(sessionId, name, staged, profile) {
+  const ticketResponse = await fetch(base + withProfile('api/auth/ws-ticket', profile), {
     method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(15000)
   });
   if (!ticketResponse.ok) throw Error('upload');
   const {ticket} = await ticketResponse.json();
   if (!ticket) throw Error('upload');
-  const url = new URL(base + withProfile('api/ws?native_dial=1'), location.origin);
+  const url = new URL(base + withProfile('api/ws?native_dial=1', profile), location.origin);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url, ['hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket]);
@@ -308,18 +323,23 @@ async function attachStaged(sessionId, name, staged) {
     };
   });
 }
-async function stageAttachments(chat) {
+async function stageAttachments(chat, profile, current) {
   for (const item of chat.attachments || []) {
     if (item.path) continue;
+    if (!current()) return;
     const form = new FormData();
     form.append('file', item.file, item.name);
-    const response = await fetch(base + withProfile('api/chat/file-upload?session_id=' + encodeURIComponent(chat.id)), {
+    const response = await fetch(base + withProfile('api/chat/file-upload?session_id=' + encodeURIComponent(chat.id), profile), {
       method:'POST', mode:'same-origin', cache:'no-store', body:form, signal:AbortSignal.timeout(60000)
     });
+    if (!current()) return;
     if (!response.ok) throw Object.assign(Error('upload'), {status:response.status});
     const data = await response.json();
+    if (!current()) return;
     if (!data?.staged_upload) throw Error('upload');
-    item.path = await attachStaged(chat.id, item.name, data.staged_upload);
+    const attached = await attachStaged(chat.id, item.name, data.staged_upload, profile);
+    if (!current()) return;
+    item.path = attached;
   }
 }
 function promptId(prompt) {
@@ -385,8 +405,8 @@ function renderControls(chat) {
     panel.append(card);
   }
 }
-async function control(path, body) {
-  const response = await fetch(base + 'api/sessions' + withProfile(path), {
+async function control(path, body, profile) {
+  const response = await fetch(base + 'api/sessions' + withProfile(path, profile), {
     method:'POST', mode:'same-origin', cache:'no-store',
     headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
     signal:AbortSignal.timeout(30000)
@@ -402,7 +422,7 @@ async function settleApproval(chat, prompt, choice) {
   try {
     const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
       '/approvals/' + encodeURIComponent(promptId(prompt));
-    await control(path, {choice, execution_generation:prompt.execution_generation});
+    await control(path, {choice, execution_generation:prompt.execution_generation}, chat.profile);
     chat.run?.pending.delete(prompt.id);
     if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
   } catch (error) {
@@ -433,7 +453,7 @@ async function answerClarification(chat, prompt, input) {
   try {
     const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
       '/clarifications/' + encodeURIComponent(promptId(prompt));
-    await control(path, {answer, execution_generation:prompt.execution_generation});
+    await control(path, {answer, execution_generation:prompt.execution_generation}, chat.profile);
     chat.run?.pending.delete(prompt.id);
     if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
   } catch (error) {
@@ -454,13 +474,14 @@ el('compose').onsubmit = async event => {
   event.preventDefault();
   const chat = selected?.state;
   if (!canSend || !chat || chat.sending || chat.run || (!chat.text.trim() && !(chat.attachments || []).length)) return;
-  const current = () => drafts.get(chat.id) === chat;
+  const profile = chat.profile || activeProfile, generation = revision;
+  const current = () => drafts.get(draftKey(profile, chat.id)) === chat && generation === revision;
   chat.sending = true;
   chat.notice = 'Sending…';
   display();
   try {
     try {
-      await stageAttachments(chat);
+      await stageAttachments(chat, profile, current);
     } catch (error) {
       if (current()) chat.notice = error.status === 403
         ? 'Attaching files is unavailable for this conversation.'
@@ -472,7 +493,7 @@ el('compose').onsubmit = async event => {
     if (chat.retry?.signature !== signature) chat.retry = {signature, text:chat.text, submission_id:crypto.randomUUID()};
     const route = '/' + encodeURIComponent(chat.id) + '/runs';
     const attachments = (chat.attachments || []).map(item => ({path:item.path}));
-    const receipt = await read(withProfile(route), current, post({
+    const receipt = await read(withProfile(route, profile), current, post({
       text:chat.retry.text, submission_id:chat.retry.submission_id,
       ...(attachments.length ? {attachments} : {})
     }));
@@ -481,7 +502,7 @@ el('compose').onsubmit = async event => {
     chat.uncertain = false;
     const label = [chat.text, ...(chat.attachments || []).map(item => item.name)].filter(Boolean).join('\n');
     chat.preview = label;
-    chat.run = {id:receipt.admission_id, path:route + '/' + encodeURIComponent(receipt.admission_id),
+    chat.run = {id:receipt.admission_id, profile, path:route + '/' + encodeURIComponent(receipt.admission_id),
       parts:[{role:'user', text:label}], pending:new Map()};
     chat.retry = null;
     chat.text = '';
@@ -493,6 +514,7 @@ el('compose').onsubmit = async event => {
       : 'Send unconfirmed. Retry unchanged text to check the same submission.';
   } finally {
     chat.sending = false;
+    if (!current()) chat.notice = '';
     display();
   }
 };
@@ -506,7 +528,7 @@ function finish(chat, receipt, status) {
   chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
   if (chat.uncertain) chat.preview = 'Unconfirmed copy\n' + run.parts.map(part => part.text).join('\n\n');
   if (selected?.state === chat) {
-    selected = {id:chat.id, button:selected.button, state:chat, replace:true};
+    selected = {id:chat.id, button:selected.button, state:chat, profile:chat.profile, replace:true};
     cursor = null;
     el('earlier').hidden = true;
     display();
@@ -515,14 +537,15 @@ function finish(chat, receipt, status) {
 }
 function watch(chat) {
   const run = chat.run;
-  const current = () => drafts.get(chat.id) === chat && chat.run === run;
+  const profile = run.profile || chat.profile || activeProfile;
+  const current = () => drafts.get(draftKey(profile, chat.id)) === chat && chat.run === run;
   function preview() {
     chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
     if (selected?.state === chat) display();
   }
   chat.notice = 'Waiting for Mercury…';
   preview();
-  const url = base + 'api/sessions' + withProfile(run.path + '/events');
+  const url = base + 'api/sessions' + withProfile(run.path + '/events', profile);
   const stream = run.stream = new EventSource(url + (run.cursor ? (url.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(run.cursor) : ''));
   const receive = event => {
     if (!current() || run.stream !== stream) return;
@@ -595,7 +618,7 @@ function watch(chat) {
     setTimeout(async () => {
       if (!current()) return;
       try {
-        const data = await read(withProfile(run.path), current, {signal:AbortSignal.timeout(15000)});
+        const data = await read(withProfile(run.path, profile), current, {signal:AbortSignal.timeout(15000)});
         if (!current()) return;
         const receipt = data.receipt;
         if (['terminal','parked','unknown'].includes(receipt.status)) {
@@ -633,7 +656,7 @@ async function read(path, current, options = {}) {
 }
 function select(button, id) {
   if (selected) selected.button.removeAttribute('aria-current');
-  selected = {button, id};
+  selected = {button, id, profile:activeProfile};
   button.setAttribute('aria-current', 'true');
   cursor = null;
   el('earlier').hidden = true;
@@ -655,11 +678,12 @@ function addChat(chat, first = false) {
 }
 async function list() {
   const generation = revision;
+  const profile = activeProfile;
   if (offset === 0 && el('inbox').open) refreshInbox();
   el('more').disabled = true;
   el('notice').textContent = 'Loading conversations…';
   try {
-    const data = await read(withProfile('?order=recent&limit=25&offset=' + offset), () => revision === generation);
+    const data = await read(withProfile('?order=recent&limit=25&offset=' + offset, profile), () => revision === generation);
     if (revision !== generation) return;
     for (const chat of data.sessions) addChat(chat);
     offset += data.sessions.length;
@@ -677,8 +701,7 @@ async function historyPage() {
   const owner = selected;
   if (!owner || owner.loading) return;
   if (!owner.state) {
-    if (!drafts.has(owner.id)) drafts.set(owner.id, {id:owner.id, text:'', attachments:[]});
-    owner.state = drafts.get(owner.id);
+    owner.state = chatDraft(owner.profile, owner.id);
     display();
   }
   owner.loading = true;
@@ -687,7 +710,7 @@ async function historyPage() {
   el('earlier').setAttribute('aria-disabled', 'true');
   el('status').textContent = 'Loading messages…';
   try {
-    const data = await read(withProfile('/' + encodeURIComponent(owner.id) + '/messages?' + query), () => selected === owner);
+    const data = await read(withProfile('/' + encodeURIComponent(owner.id) + '/messages?' + query, owner.profile), () => selected === owner);
     if (selected !== owner) return;
     if (data.session_id !== owner.id) throw Error();
     const page = document.createDocumentFragment();

@@ -300,7 +300,7 @@
   {"path": "crates/gateway/src/webhooks.rs", "literal": "x-hermes-event", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/browser_inbox.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/browser_inbox.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
-  {"path": "crates/gateway/tests/browser_workspace.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/browser_workspace.rs", "literal": "hermes-gateway-v1", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/cli_chat.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/gateway/tests/cli_chat.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/tests/fixtures/upstream-replay.json", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
