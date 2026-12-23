@@ -3008,12 +3008,8 @@ impl Shared {
                 Ok(path)
             })
             .transpose()?;
-        let source = optional_string(params, "source")?.unwrap_or(if peer.canonical {
-            "gui"
-        } else {
-            "desktop"
-        });
-        if peer.member.is_some() && !matches!(source, "gui" | "desktop" | "webui" | "cli" | "tui") {
+        let source = creation::canonical_source(optional_string(params, "source")?.unwrap_or("gui"));
+        if peer.member.is_some() && !matches!(source, "gui" | "cli" | "tui") {
             return Err(teams::denied());
         }
         if source.len() > 64 {

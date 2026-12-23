@@ -89,7 +89,7 @@
     "crates/gateway/src/catalog.rs#catalog_edit": 57,
     "crates/gateway/src/catalog.rs#delete_bot": 28,
     "crates/gateway/src/client.rs#connect_ticketed": 31,
-    "crates/gateway/src/lib.rs#create": 63,
+    "crates/gateway/src/lib.rs#create": 62,
     "crates/gateway/src/lib.rs#dispatch": 263,
     "crates/gateway/src/lib.rs#handle_event": 28,
     "crates/gateway/src/lib.rs#interrupt": 27,
