@@ -327,7 +327,8 @@ impl EffectIdentity {
 }
 
 use super::{
-    Capabilities, DeliveryBody, DeliveryIntent, DeliveryPart, GatewayError, Ingress,
+    Capabilities, DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, GatewayError, Ingress,
+    UncertainDelivery,
     runtime::{blocking, db, valid_id},
 };
 
@@ -354,7 +355,99 @@ impl ReplayScope {
     }
 }
 
+const UNCERTAIN_PAGE_SIZE: usize = 200;
+
+/// Opaque continuation for the same live adapter. Restart a scan on reconnect.
+#[derive(Clone, Debug)]
+pub struct UncertainCursor {
+    generation: String,
+    position: i64,
+    part: u32,
+}
+
+#[derive(Debug)]
+pub struct UncertainPage {
+    pub attempts: Vec<UncertainDelivery>,
+    pub next: Option<UncertainCursor>,
+}
+
 impl Ingress {
+    /// The first 200 attempts, retained for adapters that need only the head.
+    pub async fn uncertain_deliveries(&self) -> Result<Vec<UncertainDelivery>, GatewayError> {
+        Ok(self.uncertain_page(None).await?.attempts)
+    }
+
+    /// Follow `next` even when some earlier attempts lack evidence. Items
+    /// that become uncertain behind the cursor appear on the next scan.
+    pub async fn uncertain_page(
+        &self,
+        cursor: Option<UncertainCursor>,
+    ) -> Result<UncertainPage, GatewayError> {
+        let scope = self.clone();
+        blocking(move || {
+            scope.checked(true, |_| {
+                if cursor
+                    .as_ref()
+                    .is_some_and(|c| c.generation != scope.generation)
+                {
+                    return Err(GatewayError::StaleConnection);
+                }
+                let after = cursor.map(|c| (c.position, c.part));
+                let mut rows =
+                    db(scope
+                        .store
+                        .uncertain_attempts(&scope.connection, after, UNCERTAIN_PAGE_SIZE + 1))?;
+                let next = if rows.len() > UNCERTAIN_PAGE_SIZE {
+                    rows.pop();
+                    rows.last().map(|(position, attempt)| UncertainCursor {
+                        generation: scope.generation.clone(),
+                        position: *position,
+                        part: attempt.part,
+                    })
+                } else {
+                    None
+                };
+                Ok(UncertainPage {
+                    attempts: rows.into_iter().map(|(_, attempt)| attempt).collect(),
+                    next,
+                })
+            })
+        })
+        .await
+    }
+
+    /// Resolve an exact uncertain attempt using positive platform evidence.
+    /// A retryable result must prove that the platform did not accept the attempt.
+    pub async fn reconcile_delivery(
+        &self,
+        delivery: UncertainDelivery,
+        evidence: DeliveryResult,
+    ) -> Result<bool, GatewayError> {
+        match &evidence {
+            DeliveryResult::Confirmed { receipt, .. } if valid_id(receipt) => {}
+            DeliveryResult::EffectConfirmed(receipt) if valid_id(&receipt.id) => {}
+            DeliveryResult::Retryable { .. } => {}
+            _ => return Err(GatewayError::Invalid),
+        }
+        let scope = self.clone();
+        let changed = blocking(move || {
+            scope.checked(true, |_| {
+                db(scope.store.reconcile(
+                    &scope.connection,
+                    scope.installation(),
+                    &delivery,
+                    evidence,
+                    scope.capabilities().effects.durable_presentation,
+                ))
+            })
+        })
+        .await?;
+        if changed {
+            self.notify();
+        }
+        Ok(changed)
+    }
+
     /// The listener calls this only with an authenticated provider grant. The
     /// source event must already have a durable, admitted host receipt.
     pub async fn register_reply_grant(&self, grant: ReplyGrant) -> Result<bool, GatewayError> {
