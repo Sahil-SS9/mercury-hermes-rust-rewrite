@@ -459,6 +459,7 @@ struct RegressionStore {
     profiles_delay_ms: u64,
     identity_delay_ms: u64,
     member: bool,
+    profiles_unavailable: bool,
     completion_order: Vec<&'static str>,
 }
 
@@ -483,16 +484,22 @@ fn upload_filename(body: &str) -> String {
         .to_owned()
 }
 
-async fn regression_profiles(State(state): State<Regression>) -> Json<Value> {
-    let delay = state.lock().unwrap().profiles_delay_ms;
+async fn regression_profiles(State(state): State<Regression>) -> Response {
+    let (delay, unavailable) = {
+        let store = state.lock().unwrap();
+        (store.profiles_delay_ms, store.profiles_unavailable)
+    };
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     state.lock().unwrap().completion_order.push("profiles");
+    if unavailable {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     Json(json!({"profiles":[
         {"name":"alpha","is_default":true,"model":"model-alpha","provider":"provider-alpha","display_name":"Alpha"},
         {"name":"beta","is_default":false,"model":"model-beta","provider":"provider-beta","display_name":"Beta"}
-    ]}))
+    ]})).into_response()
 }
 
 async fn regression_identity(State(state): State<Regression>) -> Json<Value> {
@@ -869,18 +876,18 @@ async fn exercise_picker_order(member: bool, profiles_first: bool) {
     }
     let checks = match (member, profiles_first) {
         (true, true) => r#"
-      await wait('profiles first', () => profiles.length === 2);
+      await wait('profiles first', () => profilesReady && profiles.length === 2);
       if (!el('profile-settings').hidden) throw Error('member picker visible before identity');
       await new Promise(resolve => setTimeout(resolve, 450));
       if (canSend || !el('profile-settings').hidden || !el('compose').hidden || !el('new').hidden) throw Error('member picker visible');
-      if (!known.has('shared-chat')) throw Error('member list missing');
+      await wait('member list', () => known.has('shared-chat'));
         "#,
         (true, false) => r#"
       await new Promise(resolve => setTimeout(resolve, 100));
       if (!el('profile-settings').hidden) throw Error('member picker visible before profiles');
-      await wait('profiles later', () => profiles.length === 2);
+      await wait('profiles later', () => profilesReady && profiles.length === 2);
       if (canSend || !el('profile-settings').hidden || !el('compose').hidden || !el('new').hidden) throw Error('member picker visible');
-      if (!known.has('shared-chat')) throw Error('member list missing');
+      await wait('member list', () => known.has('shared-chat'));
         "#,
         (false, true) => r#"
       await wait('profiles first', () => profiles.length === 2);
@@ -889,10 +896,11 @@ async fn exercise_picker_order(member: bool, profiles_first: bool) {
       if (el('profile-settings').hidden || activeProfile !== 'alpha') throw Error('owner picker missing');
         "#,
         (false, false) => r#"
-      await wait('identity first', () => !el('new').hidden);
+      await wait('identity first', () => canSend);
+      if (!el('new').hidden) throw Error('new chat visible before profiles');
       if (!el('profile-settings').hidden) throw Error('picker visible before profiles');
-      await wait('profiles later', () => profiles.length === 2);
-      if (el('profile-settings').hidden || activeProfile !== 'alpha') throw Error('owner picker missing');
+      await wait('profiles later', () => profilesReady && profiles.length === 2);
+      if (el('new').hidden || el('profile-settings').hidden || activeProfile !== 'alpha') throw Error('owner picker missing');
         "#,
     };
     browser::run("", regression_routes(state.clone()), checks).await;
@@ -927,4 +935,127 @@ async fn browser_workspace_profile_picker_waits_for_identity_when_profiles_respo
 #[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
 async fn browser_workspace_profile_picker_waits_for_profiles_when_identity_responds_first() {
     exercise_picker_order(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_waits_for_slow_initial_profile_choice_before_chat_interaction() {
+    let state = Regression::default();
+    state.lock().unwrap().profiles_delay_ms = 500;
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      await wait('identity ready', () => canSend);
+      if (profilesReady) throw Error('profiles settled too early');
+      if (!el('new').hidden) throw Error('new chat enabled before profiles');
+      if (!el('compose').hidden) throw Error('composer enabled before profiles');
+      if (known.size) throw Error('chat list loaded before profiles');
+      await wait('profiles ready', () => profilesReady && activeProfile === 'alpha' && known.has('shared-chat'));
+      if (el('new').hidden) throw Error('new chat missing after profiles');
+      known.get('shared-chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      el('prompt').value = 'delayed draft';
+      el('prompt').dispatchEvent(new Event('input'));
+      el('send').click();
+      await wait('accepted', () => el('receipt').textContent.includes('accepted-1'));
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "delayed draft");
+    assert!(store.profile_queries.iter().all(|profile| profile == "alpha"));
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_refresh_with_slow_profiles_keeps_draft_and_waits_before_interaction() {
+    let state = Regression::default();
+    state.lock().unwrap().profiles_delay_ms = 400;
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('ready', () => profilesReady && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      type('draft across refresh');
+      el('refresh').click();
+      if (profilesReady || !el('new').hidden || !el('compose').hidden) throw Error('refresh enabled chat before profiles');
+      if (known.has('shared-chat')) throw Error('refresh kept stale chat list');
+      await wait('refresh ready', () => profilesReady && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('reloaded', () => selected?.state && !selected.loading);
+      if (el('prompt').value !== 'draft across refresh') throw Error('draft lost on refresh');
+      el('send').click();
+      await wait('accepted', () => el('receipt').textContent.includes('accepted-1'));
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "draft across refresh");
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_page_restore_with_slow_profiles_waits_and_keeps_the_open_draft() {
+    let state = Regression::default();
+    state.lock().unwrap().profiles_delay_ms = 400;
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('ready', () => profilesReady && activeProfile === 'alpha' && known.has('shared-chat'));
+      known.get('shared-chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      type('draft across restore');
+      window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
+      if (profilesReady || !el('new').hidden || !el('compose').hidden) throw Error('page restore enabled chat before profiles');
+      await wait('restored', () => profilesReady && activeProfile === 'alpha');
+      if (el('compose').hidden) throw Error('composer missing after restore');
+      if (el('prompt').value !== 'draft across restore') throw Error('draft lost on page restore');
+      el('send').click();
+      await wait('accepted', () => el('receipt').textContent.includes('accepted-1'));
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "alpha");
+    assert_eq!(store.submissions[0].body["text"], "draft across restore");
+}
+
+#[tokio::test]
+#[ignore = "set MERCURY_TEST_CHROME to a Chromium executable"]
+async fn browser_workspace_profile_listing_unavailable_keeps_default_chat_fallback() {
+    let state = Regression::default();
+    state.lock().unwrap().profiles_unavailable = true;
+    browser::run(
+        "",
+        regression_routes(state.clone()),
+        r#"
+      const type = value => { el('prompt').value = value; el('prompt').dispatchEvent(new Event('input')); };
+      await wait('fallback list', () => profilesReady && known.has('shared-chat'));
+      if (profiles.length || activeProfile !== '' || !el('profile-settings').hidden) throw Error('profile state not in fallback');
+      if (el('new').hidden) throw Error('new chat disabled in fallback');
+      known.get('shared-chat').click();
+      await wait('loaded', () => selected?.state && !selected.loading);
+      type('fallback draft');
+      el('send').click();
+      await wait('accepted', () => el('receipt').textContent.includes('accepted-1'));
+      if (el('prompt').value !== '') throw Error('draft not cleared after send');
+    "#,
+    )
+    .await;
+    let store = state.lock().unwrap();
+    assert_eq!(store.submissions.len(), 1);
+    assert_eq!(store.submissions[0].profile, "");
+    assert_eq!(store.submissions[0].body["text"], "fallback draft");
+    assert!(store.profile_queries.iter().all(|profile| profile.is_empty()));
 }
