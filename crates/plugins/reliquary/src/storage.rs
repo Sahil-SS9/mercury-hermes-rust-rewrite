@@ -50,6 +50,13 @@ impl Enrollment {
     }
 }
 
+/// The owner selection and its authorization must come from one read.
+/// Loading settings again at mount time can bless an old owner with a new grant.
+pub(super) struct RegisteredTopology {
+    pub(super) topology: Topology,
+    pub(super) settings: ProfileSettings,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Topology {
     version: u8,
@@ -134,7 +141,11 @@ impl Topology {
         projects
     }
 
-    fn apply_profile_registration(&mut self, home: &Path, directory: &Path) -> Result<()> {
+    fn apply_profile_registration(
+        mut self,
+        home: &Path,
+        directory: &Path,
+    ) -> Result<RegisteredTopology> {
         let settings = ProfileSettings::load(home)?;
         let mut changed = settings.memory_persistent_agent && !self.persistent_agent;
         self.persistent_agent |= settings.memory_persistent_agent;
@@ -154,9 +165,9 @@ impl Topology {
         changed |= projects != self.shared_projects;
         self.shared_projects = projects;
 
-        let next_phy = match settings.memory_shared_phylactery {
+        let next_phy = match &settings.memory_shared_phylactery {
             Some(path) => {
-                let owner = self.register_shared_owner(directory, &path, OwnerKind::Phylactery)?;
+                let owner = self.register_shared_owner(directory, path, OwnerKind::Phylactery)?;
                 if owner != self.active_phy && self.profile_phy.is_none() {
                     self.profile_phy = Some(self.active_phy);
                 }
@@ -167,9 +178,12 @@ impl Topology {
         changed |= next_phy != self.active_phy;
         self.active_phy = next_phy;
         if changed {
-            save_state(&directory.join(TOPOLOGY), self, true)?;
+            save_state(&directory.join(TOPOLOGY), &self, true)?;
         }
-        Ok(())
+        Ok(RegisteredTopology {
+            topology: self,
+            settings,
+        })
     }
 
     fn register_shared_owner(
@@ -616,7 +630,7 @@ fn open_at(
         }
     };
     let projects = library.projects()?;
-    let (directory, topology, service) =
+    let (directory, registered, service) =
         sync_managed_projects(home, name, &mut location, &projects)?;
     let enrollment = read_state(
         regular_file(&directory.join(ENROLLMENT))?
@@ -626,7 +640,7 @@ fn open_at(
         home.to_owned(),
         directory,
         enrollment,
-        topology,
+        registered,
         Some(projects),
         service,
     )
@@ -647,7 +661,7 @@ fn sync_managed_projects(
     name: &str,
     location: &mut Location,
     projects: &[Project],
-) -> Result<(PathBuf, Topology, File)> {
+) -> Result<(PathBuf, RegisteredTopology, File)> {
     check_directory(&location.root)?;
     let _root_lock = lock_root(&location.root)?;
     ensure!(
@@ -661,8 +675,8 @@ fn sync_managed_projects(
     let service = lease(&directory, "service.lock")?;
     let mut topology = Topology::load(&directory, &location.profile_id(), true)?;
     reconcile_projects(&directory, &mut topology, projects)?;
-    topology.apply_profile_registration(home, &directory)?;
-    Ok((directory, topology, service))
+    let registered = topology.apply_profile_registration(home, &directory)?;
+    Ok((directory, registered, service))
 }
 
 pub(super) fn legacy(home: &Path, name: &str) -> Result<Option<EmbeddedMemory>> {
@@ -674,13 +688,13 @@ pub(super) fn legacy(home: &Path, name: &str) -> Result<Option<EmbeddedMemory>> 
     check_directory(&directory)?;
     let service = lease(&directory, "service.lock")?;
     let profile_id = legacy_profile_id(&directory, name)?;
-    let mut topology = Topology::load(&directory, &profile_id, false)?;
-    topology.apply_profile_registration(&home, &directory)?;
+    let topology = Topology::load(&directory, &profile_id, false)?;
+    let registered = topology.apply_profile_registration(&home, &directory)?;
     EmbeddedMemory::mount(
         home,
         directory,
         read_state(enrollment)?,
-        topology,
+        registered,
         None,
         service,
     )

@@ -1175,7 +1175,9 @@ impl Session {
                     self.configure_cache_tier(&mut provider, &identity);
                 }
                 self.effective_route = Some(identity);
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
+                let request_tools = native_memory::request_tools(&snapshot,
+                    context_query.map(|_| native_tools.as_slice()), handoff.as_ref());
+                let reply = provider.stream_with_replay(request, &request_tools, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);

@@ -275,3 +275,272 @@ async fn native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switc
     server.abort();
     cases.unwrap().unwrap();
 }
+
+fn project_pin(shared: &Rel) -> Result<()> {
+    use reliquary_memory::{
+        EgoScope, Gateway, HostCredentialBinding, OwnerGrant, TrustedHostAdmission,
+    };
+    let owner = shared.owner_id();
+    let token = "fixture-shared-project-knowledge-0000001";
+    let gateway = Gateway::new();
+    gateway.mount_rel(shared, true)?;
+    let (auth, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+        "author",
+        token,
+        [OwnerGrant::OperateRel(owner)],
+    )])
+    .install(&gateway)?;
+    auth.authenticate(token)?.pin_anchor(
+        EgoScope::Rel(owner),
+        "Garden codeword violet".into(),
+        None,
+    )?;
+    Ok(())
+}
+
+fn active_query(
+    memory: &Arc<EmbeddedMemory>,
+    chat: &mercury_library::SessionSummary,
+) -> Result<GatewayMemoryQuery> {
+    let binding = memory
+        .binding_for_new_session(chat)?
+        .context("chat must follow enrollment")?;
+    let sources = Arc::new(NativeChat {
+        id: chat.id.clone(),
+        binding: binding.clone(),
+    });
+    Ok(GatewayMemoryQuery::new(
+        memory.clone(),
+        sources,
+        binding,
+        MemoryTurn {
+            session_id: chat.id.clone(),
+            admission_id: "fixture".into(),
+            admitted_ns: 1,
+            calendar_zone: "UTC".into(),
+        },
+    ))
+}
+
+fn chat_ego(query: &GatewayMemoryQuery) -> Result<Arc<dyn mercury_engine::native_ego::EgoAccess>> {
+    let access = query
+        .memory
+        .clone()
+        .ego(
+            query.sources.clone(),
+            query.turn.session_id.clone(),
+            Some(query.binding.clone()),
+        )?
+        .unwrap();
+    Ok(access)
+}
+
+fn project_context(query: &GatewayMemoryQuery) -> Result<String> {
+    Ok(chat_ego(query)?.context("", 4096)?.standing_context)
+}
+
+#[test]
+fn revoking_shared_project_access_fences_outstanding_recall_before_remount() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let library = Library::open(temp.path().join("profile"))?;
+    let workspace = temp.path().join("garden");
+    fs::create_dir(&workspace)?;
+    let project = library.add_project(&workspace)?;
+    let shared = Rel::create(temp.path().join("shared.rel"))?;
+    project_pin(&shared)?;
+    let set_grant = |allowed| {
+        let projects = if allowed {
+            json!({project.id.clone(): shared.path()})
+        } else {
+            json!({})
+        };
+        ProfileSettings::update(&library, json!({
+            "memory_provider":"reliquary", "memory_ego_enabled":true, "memory_persistent_agent":true,
+            "memory_shared_project_rels":projects
+        }).as_object().unwrap())
+    };
+    set_grant(true)?;
+    let memory = Arc::new(crate::storage::open(&library, "default", true)?.unwrap());
+    let project_chat = library.create_session(Some(&project.id), None)?;
+    let personal_chat = library.create_session(None, None)?;
+    let scoped = active_query(&memory, &project_chat)?;
+    let personal = active_query(&memory, &personal_chat)?;
+    scoped.check_session()?;
+    assert!(project_context(&scoped)?.contains("Garden codeword violet"));
+    assert!(!project_context(&personal)?.contains("Garden codeword violet"));
+    assert_eq!(scoped.binding.rel_id, personal.binding.rel_id);
+
+    set_grant(false)?;
+    assert!(memory.needs_profile_remount()?);
+    assert!(project_context(&scoped).is_err());
+    assert!(
+        scoped.check_session().is_err(),
+        "an outstanding query kept the revoked grant"
+    );
+    set_grant(true)?;
+    assert!(
+        scoped.check_session().is_err(),
+        "a new grant must not resurrect a stale query"
+    );
+    set_grant(false)?;
+    drop((personal, scoped, memory));
+
+    let reopened = Arc::new(crate::storage::open(&library, "default", false)?.unwrap());
+    let clean = active_query(&reopened, &project_chat)?;
+    clean.check_session()?;
+    assert!(!project_context(&clean)?.contains("Garden codeword violet"));
+    // No access check runs between the two changes.
+    set_grant(true)?;
+    set_grant(false)?;
+    assert!(clean.check_session().is_err());
+    Ok(())
+}
+
+#[test]
+fn pending_query_respects_provider_opt_out_and_private_owner_changes() -> Result<()> {
+    for patch in [
+        json!({"memory_provider":"off"}),
+        json!({"memory_provider":"external"}),
+        json!({"memory_shared_phylactery":"another.phy"}),
+        json!({"memory_persistent_agent":true}),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let library = Library::open(temp.path().join("profile"))?;
+        let memory = Arc::new(crate::storage::open(&library, "default", true)?.unwrap());
+        let chat = library.create_session(None, None)?;
+        let query = active_query(&memory, &chat)?;
+        query.check_session()?;
+        ProfileSettings::update(&library, patch.as_object().unwrap())?;
+        assert!(query.check_session().is_err(), "{patch}");
+        assert!(memory.needs_profile_remount()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_back_to_the_same_provider_cannot_revalidate_an_old_query() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let library = Library::open(temp.path().join("profile"))?;
+    let memory = Arc::new(crate::storage::open(&library, "default", true)?.unwrap());
+    let chat = library.create_session(None, None)?;
+    let query = active_query(&memory, &chat)?;
+    ProfileSettings::update(&library, json!({"timezone":"UTC"}).as_object().unwrap())?;
+    query.check_session()?;
+    assert!(!memory.needs_profile_remount()?);
+    // Without a decision route the toggle alone grants no private perception.
+    ProfileSettings::update(
+        &library,
+        json!({"memory_phy_perception_enabled":true}).as_object().unwrap(),
+    )?;
+    assert!(!memory.needs_profile_remount()?);
+    query.check_session()?;
+    for mode in ["off", "auto"] {
+        ProfileSettings::update(
+            &library,
+            json!({"memory_provider":mode}).as_object().unwrap(),
+        )?;
+    }
+    assert!(query.check_session().is_err());
+    drop((query, memory));
+    let fresh = Arc::new(crate::storage::open(&library, "default", false)?.unwrap());
+    active_query(&fresh, &chat)?.check_session()?;
+    // An older client editing the settings file may leave the revision intact.
+    let mut settings = ProfileSettings::load(library.root())?;
+    settings.memory_provider = mercury_engine::settings::MemoryProvider::Notes;
+    fs::write(
+        library.root().join("agent-settings.json"),
+        serde_json::to_vec(&settings)?,
+    )?;
+    assert!(fresh.check_active_phy_scope().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_private_fact_survives_reopen_for_its_profile_only_until_forgotten() -> Result<()> {
+    use mercury_engine::native_ego::{PinRequest, PinScope};
+    const FACT: &str = "The observatory ladder is crimson.";
+    let temp = tempfile::tempdir()?;
+    let create = |path: &str| -> Result<_> {
+        let library = Library::open(temp.path().join(path))?;
+        ProfileSettings::update(
+            &library,
+            json!({
+                "memory_provider":"reliquary", "memory_ego_enabled":true,
+            })
+            .as_object()
+            .unwrap(),
+        )?;
+        let memory = Arc::new(crate::storage::open(&library, "default", true)?.unwrap());
+        Ok((library, memory))
+    };
+    let (home, memory) = create("first")?;
+    let writer = home.create_session(None, None)?;
+    let reader = home.create_session(None, None)?;
+    let inserted = {
+        let first = active_query(&memory, &writer)?;
+        let result = chat_ego(&first)?.pin(PinRequest::PinAnchor {
+            scope: PinScope::Phy,
+            text: FACT.into(),
+            priority: None,
+        })?;
+        assert!(project_context(&first)?.contains(FACT));
+        result["pin"].clone()
+    };
+    let second = active_query(&memory, &reader)?;
+    assert!(project_context(&second)?.contains(FACT));
+    let (other, foreign) = create("second")?;
+    let peer = active_query(&foreign, &other.create_session(None, None)?)?;
+    assert!(!project_context(&peer)?.contains(FACT));
+    assert!(foreign.route(&second.binding).is_err());
+    let remove = || PinRequest::DeleteAnchor {
+        scope: PinScope::Phy,
+        id: inserted["id"].as_str().unwrap().to_owned(),
+        revision: inserted["revision"].as_u64().unwrap(),
+    };
+    assert!(chat_ego(&peer)?.pin(remove()).is_err());
+    drop((memory, second));
+
+    let open = || -> Result<_> {
+        Ok(Arc::new(
+            crate::storage::open(&home, "default", false)?.unwrap(),
+        ))
+    };
+    {
+        let reopened = open()?;
+        let second = active_query(&reopened, &reader)?;
+        assert!(project_context(&second)?.contains(FACT));
+        chat_ego(&second)?.pin(remove())?;
+        assert!(!project_context(&active_query(&reopened, &writer)?)?.contains(FACT));
+    }
+    assert!(!project_context(&active_query(&open()?, &reader)?)?.contains(FACT));
+    Ok(())
+}
+
+#[test]
+fn changed_grants_from_older_clients_also_invalidate_a_pending_read() -> Result<()> {
+    for patch in [
+        json!({"memory_shared_phylactery":"changed.phy"}),
+        json!({"memory_shared_project_rels":{"site":"changed.rel"}}),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let library = Library::open(temp.path().join("profile"))?;
+        let memory = Arc::new(crate::storage::open(&library, "default", true)?.unwrap());
+        let query = active_query(&memory, &library.create_session(None, None)?)?;
+        query.check_session()?;
+        let current = ProfileSettings::load(library.root())?;
+        let mut raw = serde_json::to_value(&current)?;
+        raw.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        fs::write(
+            library.root().join("agent-settings.json"),
+            serde_json::to_vec(&raw)?,
+        )?;
+        assert_eq!(
+            ProfileSettings::load(library.root())?.memory_provider_revision,
+            current.memory_provider_revision
+        );
+        assert!(query.check_session().is_err(), "{patch}");
+    }
+    Ok(())
+}

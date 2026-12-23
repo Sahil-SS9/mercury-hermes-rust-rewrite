@@ -7,7 +7,7 @@ use mercury_engine::{
     native_ego::{
         EgoAccess, EgoPackage, IdentityReview, PinPriority, PinRequest, PinScope, count_context,
     },
-    settings::{MemoryProvider, ProfileSettings},
+    settings::ProfileSettings,
 };
 use mercury_library::memory_plugin::MemorySources;
 use reliquary_memory::{
@@ -50,16 +50,14 @@ struct Access {
 
 impl Access {
     fn authority(&self) -> Result<&Instance> {
-        let settings = ProfileSettings::load(&self.memory.home)?;
-        ensure!(
-            self.memory.ego_online.load(Ordering::Acquire)
-                && settings.memory_ego_enabled
-                && settings.memory_provider.resolve(true) == MemoryProvider::Reliquary,
-            "Native Ego is no longer active for this profile"
-        );
         self.sources
             .check_ego_session(&self.session_id, self.binding.as_ref())?;
-        self.memory.check_active_phy_scope()?;
+        let settings = ProfileSettings::load(&self.memory.home)?;
+        self.memory.check_recall_scope(&settings)?;
+        ensure!(
+            self.memory.ego_online.load(Ordering::Acquire) && settings.memory_ego_enabled,
+            "Native Ego is no longer active for this profile"
+        );
         self.memory
             .ego_authority
             .as_ref()

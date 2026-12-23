@@ -189,7 +189,7 @@
     "crates/plugins/discord/src/settings.rs#validate": 27,
     "crates/plugins/discord/src/settings.rs#verify_home": 30,
     "crates/plugins/discord/src/socket.rs#dispatches": 28,
-    "crates/plugins/reliquary/src/memory.rs#mount": 42,
+    "crates/plugins/reliquary/src/memory.rs#mount": 41,
     "crates/plugins/reliquary/src/memory.rs#search_user_archive_on_route": 28,
     "crates/plugins/reliquary/src/memory/tests/transfer.rs#copied_source_move_checks_ownership_and_replays_only_the_exact_receipt": 27,
     "crates/plugins/reliquary/src/query.rs#invoke_once": 46,
