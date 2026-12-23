@@ -191,6 +191,11 @@ impl DraftOutbox {
     pub(super) fn retry(&mut self) {
         let _ = self.flush();
     }
+    /// Drop pending drafts beneath a cache directory that is being deliberately purged, while
+    /// leaving every other chat's unsaved words in place.
+    pub(super) fn retire_under(&mut self, root: &Path) {
+        self.pending.retain(|directory, _| !directory.starts_with(root));
+    }
     /// Write every unsaved draft once. A failed write stays pending and is reported, so a caller
     /// that must not lose words before exiting can keep its window open.
     pub(super) fn flush(&mut self) -> Result<(), String> {
@@ -1074,5 +1079,29 @@ mod tests {
         fs::create_dir(dir.join("draft.txt")).unwrap();
         assert!(write_draft(dir, "new words").is_err(), "rename onto a directory fails");
         assert!(write_draft(dir, "").is_err(), "clearing a draft that is a directory fails");
+    }
+
+    #[test]
+    fn draft_outbox_retire_under_keeps_sibling_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let purge = home.path().join("gateway-views").join("k-one");
+        let chat = purge.join("sessions").join("a");
+        let sibling = home.path().join("gateway-views").join("k-one-extra").join("sessions").join("b");
+        let other = home.path().join("gateway-views").join("k-two").join("sessions").join("c");
+        let mut outbox = DraftOutbox::default();
+        for (dir, text) in [(&chat, "purged"), (&sibling, "sibling"), (&other, "other")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::create_dir(dir.join("draft.tmp")).unwrap();
+            assert!(outbox.persist(dir, text).is_err());
+            fs::remove_dir(dir.join("draft.tmp")).unwrap();
+        }
+        outbox.retire_under(&purge);
+        assert_eq!(outbox.pending(&chat), None, "the purged cache's pending draft is retired");
+        assert_eq!(outbox.pending(&sibling), Some("sibling"), "a sibling sharing a name prefix is not beneath the purge");
+        assert_eq!(outbox.pending(&other), Some("other"), "another cache keeps its pending draft");
+        outbox.flush().unwrap();
+        assert!(!chat.join("draft.txt").exists(), "a retired draft is never rewritten");
+        assert_eq!(fs::read_to_string(sibling.join("draft.txt")).unwrap(), "sibling");
+        assert_eq!(fs::read_to_string(other.join("draft.txt")).unwrap(), "other");
     }
 }

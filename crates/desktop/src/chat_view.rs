@@ -285,7 +285,8 @@ impl Mercury {
         }
         if withdrawn && let (Some(library), Some(key)) = (&self.library, route.view_key()) {
             let path = remote::cache(&library.root().join("gateway-views"), &key);
-            if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
+            self.draft_outbox.retire_under(&path);
+            if let Err(error) = std::fs::remove_dir_all(&path) && error.kind() != std::io::ErrorKind::NotFound {
                 self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
             }
         }
@@ -770,6 +771,7 @@ impl Mercury {
         self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
         self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
         self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
+        if let Some(directory)=&directory { self.draft_outbox.retire_under(directory); }
         if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
         self.list_gateway_chats();
     }
@@ -1218,7 +1220,8 @@ impl Mercury {
                 }
                 if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
                     let path = remote::cache(&library.root().join("gateway-views"), &key);
-                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
+                    self.draft_outbox.retire_under(&path);
+                    if let Err(error) = std::fs::remove_dir_all(&path) && error.kind() != std::io::ErrorKind::NotFound {
                         self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
                     }
                 }

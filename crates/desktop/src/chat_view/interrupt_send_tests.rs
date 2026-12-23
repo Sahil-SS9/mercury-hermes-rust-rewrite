@@ -1280,3 +1280,123 @@ fn stopping_a_stalled_capture_keeps_it_for_retry_with_its_submission() {
         });
     });
 }
+
+#[test]
+fn signing_out_retires_under_the_purged_cache_and_lets_the_window_close() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let gateway = stalled_gateway().await;
+            let mut app = stalled_app(&gateway).await;
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let selected = remote_chat(&app, "chat-a");
+            open_remote_ready(&mut app, &selected);
+            app.composer = text_editor::Content::with_text("unsent remote");
+            std::fs::create_dir(selected.directory.join("draft.tmp")).unwrap();
+            assert!(app.save_draft().is_err());
+            assert_eq!(app.draft_outbox.pending(&selected.directory), Some("unsent remote"));
+
+            // A pooled route on the same gateway that is not the selected chat: only the
+            // purge list of the sign-out handler retires it.
+            let pooled_route = remote::Route::Remote {
+                origin: gateway.origin.clone(), stock_base: None, profile: Some("worker".into()),
+                token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+            };
+            let pooled_key = pooled_route.view_key().unwrap();
+            let pooled = remote::remote_summary(&root, &pooled_key, &json!({"id":"chat-b","title":"B"})).unwrap();
+            std::fs::create_dir_all(&pooled.directory).unwrap();
+            std::fs::create_dir(pooled.directory.join("draft.tmp")).unwrap();
+            assert!(app.draft_outbox.persist(&pooled.directory, "unsent pooled").is_err());
+            app.gateway_pool.insert(pooled_route.clone(),
+                remote::Connection::new(root.clone(), pooled_route.clone(), app.config.clone()));
+
+            // Another chat outside the purged cache keeps its pending draft.
+            let local = app.library.as_ref().unwrap().create_session(None, Some("Local draft")).unwrap();
+            std::fs::create_dir_all(&local.directory).unwrap();
+            std::fs::create_dir(local.directory.join("draft.tmp")).unwrap();
+            assert!(app.draft_outbox.persist(&local.directory, "kept local").is_err());
+
+            let selected_route = app.chat.connection.as_ref().unwrap().route.clone();
+            assert!(app.gateway_pool.contains_key(&selected_route), "the selected route is pooled");
+            assert_eq!(selected_route.auth_origin(), Some(gateway.origin.as_str()), "the selected route matches the sign-out origin");
+            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+                root.clone(), gateway.origin.clone(), Ok(()),
+            )));
+            assert!(!app.gateway_pool.contains_key(&selected_route), "the signed-out route left the pool");
+            assert_eq!(app.draft_outbox.pending(&selected.directory), None,
+                "the selected chat's pending draft is retired with its purged cache");
+            assert_eq!(app.draft_outbox.pending(&pooled.directory), None,
+                "a pooled route on the signed-out gateway is retired too");
+            assert_eq!(app.draft_outbox.pending(&local.directory), Some("kept local"),
+                "another chat keeps its pending draft");
+            assert!(!pooled.directory.exists(), "the pooled route's cache was removed");
+
+            // Recreating the path must not resurrect the discarded text, and close must succeed.
+            std::fs::create_dir_all(&selected.directory).unwrap();
+            std::fs::create_dir_all(&pooled.directory).unwrap();
+            std::fs::remove_dir(local.directory.join("draft.tmp")).unwrap();
+            HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::recovery::begin(&root);
+            app.banner = None;
+            let _ = app.update(Message::Close);
+            assert!(app.banner.is_none(), "close succeeds after the purge retired the pending draft");
+            assert!(!root.join("desktop-running.json").exists(), "the window closed");
+            assert!(!selected.directory.join("draft.txt").exists(), "the selected chat's old draft stays gone");
+            assert!(!pooled.directory.join("draft.txt").exists(), "the pooled chat's old draft stays gone");
+            assert_eq!(std::fs::read_to_string(local.directory.join("draft.txt")).unwrap(), "kept local",
+                "the other chat's pending draft was written");
+            HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+            gateway.server.abort();
+        });
+    });
+}
+
+#[test]
+fn revoking_or_removing_a_cache_retires_only_its_pending_drafts() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let route = |origin: &str| remote::Route::Remote {
+            origin: origin.into(), stock_base: None, profile: None,
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        };
+        let pending_chat = |app: &mut Mercury, origin: &str, id: &str, words: &str| {
+            let key = route(origin).view_key().unwrap();
+            let chat = remote::remote_summary(app.library.as_ref().unwrap().root(), &key, &json!({"id": id})).unwrap();
+            std::fs::create_dir_all(&chat.directory).unwrap();
+            std::fs::create_dir(chat.directory.join("draft.tmp")).unwrap();
+            assert!(app.draft_outbox.persist(&chat.directory, words).is_err());
+            (key, chat)
+        };
+        // A revoked route that is not the selected connection.
+        let alpha = route("https://alpha.example");
+        let (alpha_key, alpha_chat) = pending_chat(&mut app, "https://alpha.example", "chat-a", "revoked words");
+        app.pooled_gateway(root.clone(), alpha.clone());
+        let alpha_cache = remote::cache(&root.join("gateway-views"), &alpha_key);
+        let _ = app.gateway_policy(alpha.clone(), true);
+        assert_eq!(app.draft_outbox.pending(&alpha_chat.directory), None,
+            "the revoked route's pending draft is retired");
+        assert!(!alpha_cache.exists(), "the revoked route's cache is removed");
+
+        // The selected connection is revoked by the gateway.
+        let beta = route("https://beta.example");
+        let (beta_key, beta_chat) = pending_chat(&mut app, "https://beta.example", "chat-b", "withdrawn words");
+        app.pooled_gateway(root.clone(), beta.clone());
+        app.chat.connection = Some(remote::Connection::new(root.clone(), beta.clone(), app.config.clone()));
+        let beta_cache = remote::cache(&root.join("gateway-views"), &beta_key);
+        let _ = app.gateway_policy(beta.clone(), true);
+        assert_eq!(app.draft_outbox.pending(&beta_chat.directory), None,
+            "the selected connection's pending draft is retired");
+        assert!(!beta_cache.exists(), "the selected connection's cache is removed");
+
+        // Deleting a roster/group chat retires that chat's cache only.
+        let (_, group_chat) = pending_chat(&mut app, "https://gamma.example", "group-chat", "group words");
+        let (_, other_chat) = pending_chat(&mut app, "https://gamma.example", "other-chat", "other words");
+        app.current = Some(group_chat.clone());
+        app.close_deleted_roster();
+        assert_eq!(app.draft_outbox.pending(&group_chat.directory), None,
+            "the deleted group chat's pending draft is retired");
+        assert!(!group_chat.directory.exists(), "the deleted group chat's cache is removed");
+        assert_eq!(app.draft_outbox.pending(&other_chat.directory), Some("other words"),
+            "another chat keeps its pending draft");
+    });
+}
