@@ -121,6 +121,55 @@ pub(crate) fn plugin_process(
     inherited.chain(configured).filter(|(key, _)| !key.to_str().is_some_and(app_owned)).collect()
 }
 
+/// Resolve stdio env references using exactly the inputs this child may
+/// inherit. A replacement is data, even if it contains another placeholder.
+pub(crate) fn expand_stdio_env(
+    entries: &mut Vec<(String, String)>,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+    plugin_config: &[(String, String)],
+    expand_plugin: impl Fn(&str) -> String,
+) {
+    let listed = plugin_process(parent, plugin_config, Inherit::Listed);
+    entries.retain_mut(|(_, value)| {
+        let Some(resolved) = expand_value(value, &listed, &expand_plugin) else {
+            return false;
+        };
+        *value = resolved;
+        true
+    });
+}
+
+fn expand_value(
+    template: &str,
+    listed: &[(OsString, OsString)],
+    expand_plugin: &impl Fn(&str) -> String,
+) -> Option<String> {
+    static VARIABLE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}").unwrap());
+    let mut output = String::new();
+    let mut start = 0;
+    for matched in VARIABLE.captures_iter(template) {
+        let name = &matched[1];
+        if matches!(name, "PLUGIN_ROOT" | "PLUGIN_DATA") {
+            continue;
+        }
+        let token = matched.get(0)?;
+        let (_, value) = listed.iter().rev().find(|(key, _)| {
+            let name = std::ffi::OsStr::new(name);
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key.as_os_str() == name
+            }
+        })?;
+        output.push_str(&expand_plugin(&template[start..token.start()]));
+        output.push_str(value.to_str()?);
+        start = token.end();
+    }
+    output.push_str(&expand_plugin(&template[start..]));
+    Some(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +213,90 @@ mod tests {
             }
         }
         assert_eq!(legacy("MERCURY_HOME"), None);
+    }
+
+    #[test]
+    fn stdio_references_see_only_this_plugins_grants_and_do_not_reparse_values() {
+        let parent = [
+            ("PATH", "bin"),
+            ("HOME", "/home/${PATH}"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("LANG", ""),
+            ("SECRET_TOKEN", "host-only"),
+            ("MERCURY_API_KEY", "app-only"),
+            ("PLUGIN_CONFIG_COLOR", "different-plugin"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()));
+        let config = vec![("PLUGIN_CONFIG_COLOR".to_owned(), "blue:${PATH}".to_owned())];
+        let mut entries = [
+            (
+                "MIXED",
+                "${PLUGIN_ROOT}/${PATH}/${PLUGIN_DATA}/${config.color}/${HOME}",
+            ),
+            ("CACHE", "${XDG_CACHE_HOME}:${PATH}${PATH}"),
+            ("EMPTY", "before${LANG}after"),
+            ("EXPLICIT", "${PLUGIN_CONFIG_COLOR}"),
+            ("MISSING", "${XDG_UNSET}"),
+            ("SECRET", "prefix${SECRET_TOKEN}suffix"),
+            ("API", "${MERCURY_API_KEY}"),
+            ("UNKNOWN", "${PLUGIN_CONFIG_MISSING}"),
+            ("SIBLING", "${MIXED}"),
+            ("HALF", "${PATH}/${SECRET_TOKEN}"),
+            ("LITERAL", "literal $PATH and ${1}"),
+            ("NORMAL", "${PLUGIN_ROOT}/${config.color}"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .to_vec();
+        expand_stdio_env(&mut entries, parent, &config, |s| {
+            s.replace("${PLUGIN_ROOT}", "checkout")
+                .replace("${PLUGIN_DATA}", "state")
+                .replace("${config.color}", "blue:${PATH}")
+        });
+        let map = entries
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(map.len(), 6);
+        assert_eq!(
+            map["MIXED"],
+            "checkout/bin/state/blue:${PATH}//home/${PATH}"
+        );
+        assert_eq!(map["CACHE"], "cache:binbin");
+        assert_eq!(map["EMPTY"], "beforeafter");
+        assert_eq!(map["EXPLICIT"], "blue:${PATH}");
+        assert_eq!(map["LITERAL"], "literal $PATH and ${1}");
+        assert_eq!(map["NORMAL"], "checkout/blue:${PATH}");
+    }
+
+    #[test]
+    fn stdio_uses_platform_name_matching_and_configured_values_only() {
+        let parent = [
+            ("PATH".into(), "local".into()),
+            ("TOKEN".into(), "outside".into()),
+        ];
+        let mut entries = vec![
+            ("Result".into(), "${Path}".into()),
+            ("Token".into(), "${TOKEN}".into()),
+        ];
+        expand_stdio_env(&mut entries, parent, &[], str::to_owned);
+        if cfg!(windows) {
+            assert_eq!(entries, [("Result".to_owned(), "local".to_owned())]);
+        } else {
+            assert!(entries.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_unicode_in_a_listed_value_cannot_partially_populate_stdio_env() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut env = vec![("NAME".to_owned(), "prefix${HOME}".to_owned())];
+        expand_stdio_env(
+            &mut env,
+            [("HOME".into(), OsString::from_vec(vec![0xff]))],
+            &[],
+            str::to_owned,
+        );
+        assert!(env.is_empty());
     }
 
     #[test]

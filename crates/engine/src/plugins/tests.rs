@@ -346,7 +346,8 @@ async fn an_enabled_plugin_runs_its_stdio_server_and_a_disabled_one_does_not() {
     fs::create_dir_all(&pkg).unwrap();
     fs::write(pkg.join("plugin.json"), r#"{"name":"echo-kit","version":"0.1.0"}"#).unwrap();
     let python = if cfg!(windows) { "python" } else { "python3" };
-    let manifest = serde_json::json!({"mcpServers":{"echo":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}});
+    let manifest = serde_json::json!({"mcpServers":{"echo":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"],
+        "env":{"CARGO_MANIFEST_DIR":"${CARGO_MANIFEST_DIR}"}}}});
     fs::write(pkg.join("mcp.json"), manifest.to_string()).unwrap();
     fs::write(pkg.join("server.py"), r#"
 import json, sys, os
