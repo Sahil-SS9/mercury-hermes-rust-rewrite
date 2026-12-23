@@ -373,6 +373,33 @@ pub(super) fn busy_control(text: &str, username: &str) -> Option<BusyControl> {
     })
 }
 
+// A scheduling hint only. The normal intake path still authorizes and applies the stop.
+#[derive(Default)]
+pub(super) struct PendingStops(Vec<(i64, Room, String)>);
+
+impl PendingStops {
+    pub fn from_batch(updates: &[Value], username: &str) -> Self {
+        Self(updates.iter().filter_map(|update| {
+            let raw = update.get("message").or_else(|| update.get("channel_post"))?;
+            let text = raw["text"].as_str().or_else(|| raw["caption"].as_str())?;
+            if command_parts(text.trim(), username)?.0 != "stop" {
+                return None;
+            }
+            let (destination, kind) = Destination::from_message(raw)?;
+            let sender = raw.pointer("/from/id")?.as_i64()?.to_string();
+            Some((id(update)?, destination.room(kind), sender))
+        }).collect())
+    }
+
+    pub fn advance(&mut self, update_id: i64) {
+        self.0.retain(|(id, _, _)| *id > update_id);
+    }
+
+    pub fn holds(&self, room: &Room, sender: &str) -> bool {
+        self.0.iter().any(|(_, target, actor)| target == room && actor == sender)
+    }
+}
+
 pub(super) fn other_command(raw: &Value, bot: &Bot) -> bool {
     raw["text"]
         .as_str()
@@ -433,4 +460,27 @@ fn read_file(raw: &Value, fallback: &str, voice: bool) -> Option<File> {
             .and_then(|n| usize::try_from(n).ok()),
         voice,
     })
+}
+
+#[test]
+fn only_future_stops_hold_the_matching_senders_topic() {
+    let update = |id, text| serde_json::json!({
+        "update_id":id, "message":{
+            "chat":{"id":-100123,"type":"supergroup","is_forum":true},
+            "message_thread_id":7, "from":{"id":42}, "caption":text
+        }
+    });
+    let batch = [
+        update(10, "/stop"), update(12, " /stop@FixtureBot "),
+        update(13, "/stop@other"), update(14, "/status"),
+    ];
+    let mut pending = PendingStops::from_batch(&batch, "fixturebot");
+    let topic = Room { kind: RoomKind::Group, chat: "-100123".into(), thread: Some("thread:7".into()) };
+    assert!(pending.holds(&topic, "42"));
+    assert!(!pending.holds(&topic, "73"));
+    assert!(!pending.holds(&Room { thread: Some("thread:8".into()), ..topic.clone() }, "42"));
+    pending.advance(11);
+    assert!(pending.holds(&topic, "42"));
+    pending.advance(12);
+    assert!(!pending.holds(&topic, "42"));
 }

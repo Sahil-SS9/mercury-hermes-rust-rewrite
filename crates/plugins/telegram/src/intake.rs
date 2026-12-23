@@ -393,6 +393,9 @@ impl Telegram {
                 Err(error) => return connection_failure(error),
             };
             let polled_at = now();
+            // Let unrelated downloads proceed while a slow update delays a stop.
+            *self.0.intake.lock().await =
+                updates::PendingStops::from_batch(&updates, &self.0.bot.identity.username);
             // A malformed identity breaks the proven prefix. Its successors
             // must wait for another delivery of the batch.
             let mut delivered = None;
@@ -427,7 +430,9 @@ impl Telegram {
         cancel: &CancellationToken,
     ) -> Result<(), GatewayError> {
         let update_id = updates::id(update).ok_or(GatewayError::Invalid)?;
-        let _serial = self.0.intake.lock().await;
+        let mut pending = self.0.intake.lock().await;
+        // Keep the lock through admission so a download cannot race the stop itself.
+        pending.advance(update_id);
         let (previous, mut checkpoint) = cursor(ingress).await?;
         checkpoint.record(update_id, polling, now());
         let event_id = format!("telegram-update-{}-{update_id}", checkpoint.epoch);
