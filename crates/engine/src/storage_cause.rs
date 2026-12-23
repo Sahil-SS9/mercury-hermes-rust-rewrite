@@ -45,21 +45,23 @@ pub fn cause(error: &anyhow::Error) -> Cause {
     use rusqlite::ErrorCode;
     use std::io::ErrorKind;
 
-    if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        match io.kind() {
-            ErrorKind::StorageFull => return Cause::DiskFull,
-            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return Cause::ReadOnly,
-            ErrorKind::WouldBlock => return Cause::Locked,
-            _ => {}
+    for error in error.chain() {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::StorageFull => return Cause::DiskFull,
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return Cause::ReadOnly,
+                ErrorKind::WouldBlock => return Cause::Locked,
+                _ => {}
+            }
         }
-    }
-    if let Some(code) = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) {
-        match code {
-            ErrorCode::DiskFull => return Cause::DiskFull,
-            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return Cause::Locked,
-            ErrorCode::ReadOnly | ErrorCode::PermissionDenied => return Cause::ReadOnly,
-            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => return Cause::Corrupt,
-            _ => {}
+        if let Some(code) = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) {
+            match code {
+                ErrorCode::DiskFull => return Cause::DiskFull,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return Cause::Locked,
+                ErrorCode::ReadOnly | ErrorCode::PermissionDenied => return Cause::ReadOnly,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => return Cause::Corrupt,
+                _ => {}
+            }
         }
     }
     // An outer context may include arbitrary folder names such as "blocked".
@@ -157,6 +159,43 @@ mod tests {
         let wrapped = io(ErrorKind::StorageFull).context("could not save blocked/profile");
         assert_eq!(cause(&wrapped), Cause::DiskFull);
         assert_eq!(text("request blocked"), Cause::Unavailable);
+    }
+
+    #[test]
+    fn typed_causes_inside_wrappers_survive_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let persist = tempfile::PersistError {
+            error: std::io::Error::new(std::io::ErrorKind::StorageFull, "opaque failure"),
+            file,
+        };
+        let wrapped = anyhow::Error::new(persist).context("Could not save the conversation");
+        assert_eq!(cause(&wrapped), Cause::DiskFull);
+        assert_eq!(
+            refused("Could not save the conversation", &wrapped),
+            "Could not save the conversation. Free disk space on the profile volume."
+        );
+
+        #[derive(Debug)]
+        struct Opaque(rusqlite::Error);
+        impl std::fmt::Display for Opaque {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("opaque failure")
+            }
+        }
+        impl std::error::Error for Opaque {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let failed = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            Some("opaque failure".into()),
+        );
+        assert_eq!(
+            cause(&anyhow::Error::new(Opaque(failed)).context("Could not save the conversation")),
+            Cause::DiskFull
+        );
     }
 
     #[test]

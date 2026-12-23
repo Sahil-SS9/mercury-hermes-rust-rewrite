@@ -315,3 +315,32 @@ async fn an_owner_whose_lock_cannot_be_taken_recovers_without_displacing_a_live_
     client.close();
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_owner_whose_rename_lock_cannot_be_taken_names_the_lock_operation() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+
+    // The rename fence beside the profiles folder cannot be created, the way a full volume cannot
+    // add its file: the path is a directory. Starting a named profile reports the lock operation
+    // and the recovery for its cause.
+    let renames = home.parent().unwrap().join(".gateway-profile-renames.lock");
+    std::fs::create_dir(&renames).unwrap();
+    let failed = host.start_profile(config(&home, &provider)).await.unwrap_err();
+    let message = format!("{failed:#}");
+    assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+    assert!(
+        message.contains("Check that this profile's folder is writable.")
+            || message.contains("Check this profile's storage access."),
+        "{message}"
+    );
+
+    // Space returns: removing the blocked path lets the same profile start.
+    std::fs::remove_dir(&renames).unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    owner.drain(Duration::from_secs(10)).await.unwrap();
+    host.shutdown().await.unwrap();
+}

@@ -102,6 +102,18 @@ impl DelegationControls {
         self.0.state.lock().unwrap().storage_warning.take()
     }
 
+    /// Deliver the one report of a failed durable delegation save when the bounded event channel
+    /// has room, keeping it pending otherwise so a full channel never loses it.
+    pub fn deliver_storage_warning(&self, events: &async_channel::Sender<crate::Event>) {
+        let mut state = self.0.state.lock().unwrap();
+        let Some(warning) = state.storage_warning.clone() else {
+            return;
+        };
+        if events.try_send(crate::Event::Warning(warning)).is_ok() {
+            state.storage_warning = None;
+        }
+    }
+
     pub fn list(&self, id: Option<&str>) -> Vec<Progress> {
         let mut result: Vec<_> = self
             .0

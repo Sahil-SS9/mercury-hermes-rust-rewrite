@@ -41,16 +41,17 @@ impl Drop for ProfileLock {
 }
 
 pub(super) fn try_profile_lock(root: &Path) -> Result<Option<ProfileLock>> {
-    let _renames = lock_profile_renames(root)?;
-    try_local_owner_lock(root)
-        .map(|lock| lock.map(ProfileLock))
-        .map_err(|error| {
-            let message = mercury_engine::storage_cause::refused(
-                "Could not lock this profile's gateway owner",
-                &error,
-            );
-            error.context(message)
-        })
+    let acquired = (|| -> Result<Option<ProfileLock>> {
+        let _renames = lock_profile_renames(root)?;
+        Ok(try_local_owner_lock(root)?.map(ProfileLock))
+    })();
+    acquired.map_err(|error| {
+        let message = mercury_engine::storage_cause::refused(
+            "Could not lock this profile's gateway owner",
+            &error,
+        );
+        error.context(message)
+    })
 }
 
 /// Serialize startup with profile moves. The file is outside the directory
@@ -1201,5 +1202,24 @@ mod tests {
         };
         let message = format!("{error:#}");
         assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+    }
+
+    #[test]
+    fn a_rename_lock_that_cannot_be_created_names_the_lock_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = directory.path().join("profiles");
+        let root = profiles.join("alpha");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(profiles.join(".gateway-profile-renames.lock")).unwrap();
+        let Err(error) = try_profile_lock(&root) else {
+            panic!("a rename lock path that is a directory cannot be locked");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+        assert!(
+            message.contains("Check that this profile's folder is writable.")
+                || message.contains("Check this profile's storage access."),
+            "{message}"
+        );
     }
 }

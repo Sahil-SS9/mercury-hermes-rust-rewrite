@@ -351,6 +351,55 @@ async fn a_failed_recovery_rewrite_reports_the_saved_delegations_on_the_next_tur
     service.abort();
 }
 
+#[tokio::test]
+async fn a_full_event_channel_keeps_the_storage_warning_pending_until_a_later_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let mut row = Progress {
+        id: "first".into(),
+        delegation_id: "batch".into(),
+        role: "default".into(),
+        status: "queued".into(),
+        background: true,
+        ..Default::default()
+    };
+    let token = controls
+        .enqueue(std::slice::from_ref(&row), &CancellationToken::new())
+        .unwrap()
+        .remove(0);
+    assert!(controls.start(&mut row, 1, &token).await.unwrap());
+    controls.bind(&mut row, [3; 32]).unwrap();
+    drop(controls);
+
+    let blocked = no_room(directory.path());
+    let recovered = DelegationControls::open(directory.path()).unwrap();
+    let (events, received) = async_channel::bounded(1);
+    events.try_send(Event::Warning("channel occupant".into())).unwrap();
+    recovered.deliver_storage_warning(&events);
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Event::Warning(ref message) if message == "channel occupant"
+    ));
+    assert!(received.try_recv().is_err(), "a full channel delivered nothing");
+
+    // Draining the channel lets a later attempt deliver exactly one warning.
+    recovered.deliver_storage_warning(&events);
+    let delivered = received.try_recv().unwrap();
+    assert!(
+        matches!(
+            delivered,
+            Event::Warning(ref message)
+                if message.starts_with("Could not save the recovered conversation delegations.")
+        ),
+        "{delivered:?}"
+    );
+    assert!(received.try_recv().is_err(), "exactly one warning was delivered");
+    recovered.deliver_storage_warning(&events);
+    assert!(received.try_recv().is_err(), "the delivered warning is not repeated");
+    assert!(recovered.take_storage_warning().is_none(), "delivery consumed the warning");
+    blocked.release();
+}
+
 #[derive(Clone, Default)]
 struct GatedServer {
     seen: Arc<Mutex<Vec<Value>>>,
