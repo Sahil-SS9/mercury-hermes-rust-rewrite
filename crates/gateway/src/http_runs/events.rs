@@ -31,7 +31,12 @@ fn encode(run_id: &str, epoch: &str, sequence: u64, terminal: bool) -> String {
     URL_SAFE_NO_PAD.encode(value.to_string())
 }
 
-fn position(headers: &HeaderMap, query: Watch, run_id: &str) -> Result<Cursor, Response> {
+fn position(
+    headers: &HeaderMap,
+    query: Watch,
+    run: &Run,
+    shared: &Shared,
+) -> Result<Cursor, Response> {
     let mut values = headers.get_all("last-event-id").iter();
     let header = values
         .next()
@@ -48,7 +53,7 @@ fn position(headers: &HeaderMap, query: Watch, run_id: &str) -> Result<Cursor, R
         .flatten()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| invalid("Invalid run cursor"))?;
-    if id != run_id || cursor.epoch.as_deref().is_none_or(str::is_empty) {
+    if !run.matches_id(shared, &id) || cursor.epoch.as_deref().is_none_or(str::is_empty) {
         return Err(invalid("Use a cursor from this run"));
     }
     Ok(cursor)
@@ -80,8 +85,8 @@ pub(super) async fn watch(
     query: Watch,
 ) -> Result<Response, Response> {
     check_profile(&shared, query.profile.as_deref())?;
+    let cursor = position(&headers, query, &run, &shared)?;
     let run_id = run.id(&shared);
-    let cursor = position(&headers, query, &run_id)?;
     let first = run
         .snapshot(&shared, cursor.sequence, cursor.epoch.as_deref())
         .await

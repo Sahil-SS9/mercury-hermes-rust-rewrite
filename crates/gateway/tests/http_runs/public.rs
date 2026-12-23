@@ -96,6 +96,137 @@ pub(super) async fn frame(request: RequestBuilder, want: &str) -> (String, Value
     .unwrap()
 }
 
+fn old_handle(scope: &str, run: &Value) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let value = json!([scope, run["session_id"], run["admission_id"]]);
+    format!("run_{}", URL_SAFE_NO_PAD.encode(value.to_string()))
+}
+
+// Recreate the key binding an earlier release left behind. Change just the
+// pointer in the stopped profile and keep the original request fingerprint.
+fn save_legacy_binding(home: &std::path::Path, run: &Value) {
+    use mercury_engine::db::{open, read_document, write_document};
+    let profile = mercury_gateway::owner::profile_id(home).unwrap();
+    let mut db = open(home).unwrap();
+    let mut changed = 0;
+    for stripe in 0..32 {
+        let name = format!("public-run-keys-{stripe}");
+        let Some(before) = read_document(&mut db, &name).unwrap() else {
+            continue;
+        };
+        let mut after = before.clone();
+        for (_, _, body) in &mut after.records {
+            let mut binding: Value = serde_json::from_str(body).unwrap();
+            if binding["run_id"] == run["run_id"] {
+                binding["run_id"] = json!(old_handle(&profile, run));
+                *body = binding.to_string();
+                changed += 1;
+            }
+        }
+        if after != before {
+            write_document(&mut db, &name, Some(&before), &after).unwrap();
+        }
+    }
+    assert_eq!(changed, 1);
+}
+
+// Existing clients can present old handles and matching stream cursors after
+// an upgrade. Every response must use the public handle, including old URLs.
+#[tokio::test]
+async fn hosted_run_handles_keep_paths_private_and_resume_legacy_requests() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("run-handles").unwrap().path;
+    let profile = mercury_gateway::owner::profile_id(&home).unwrap();
+    let host = GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let provider = Provider::start().await;
+    let start = || host.start_profile(GatewayConfig::new(&home, provider.config()));
+    let owner = start().await.unwrap();
+    let client = http();
+    let submit = |base: String, token: String| {
+        client
+            .post(format!("{base}/v1/runs"))
+            .bearer_auth(token)
+            .header("Idempotency-Key", "hosted-retry")
+            .json(&json!({"input":"provider refusal fixture"}))
+    };
+    let token = owner.local_token().await.unwrap();
+    let run = send(
+        submit(owner.api_base_url(), token.clone()),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let old = old_handle(&profile, &run);
+    let foreign = old_handle("a-different-profile", &run);
+    let canonical = run["run_id"].as_str().unwrap();
+    let raw = URL_SAFE_NO_PAD
+        .decode(canonical.strip_prefix("run_").unwrap())
+        .unwrap();
+    let tuple: [String; 3] = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        !tuple[0].contains(&profile),
+        "run handle exposes the profile path"
+    );
+    assert!(tuple[0].starts_with("home:"));
+    assert_eq!(tuple[1], run["session_id"]);
+    assert_eq!(tuple[2], run["admission_id"]);
+
+    let stream = format!("{}{}/events", owner.api_base_url(), route(&run));
+    let (resume, _) = frame(client.get(stream).bearer_auth(token), "run.failed").await;
+    owner.drain(Duration::from_secs(5)).await.unwrap();
+    save_legacy_binding(&home, &run);
+    let reopened = start().await.unwrap();
+    let token = reopened.local_token().await.unwrap();
+    let retry = submit(reopened.api_base_url(), token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+    assert_eq!(retry.headers()["idempotency-replayed"], "true");
+    assert_eq!(retry.json::<Value>().await.unwrap(), run);
+
+    let base = reopened.api_base_url();
+    let fetch = |id: &str| {
+        client
+            .get(format!("{base}/v1/runs/{id}"))
+            .bearer_auth(&token)
+    };
+    let saved = send(fetch(&old), StatusCode::OK).await;
+    assert_eq!(saved["run_id"], canonical);
+    assert_eq!(saved["status"], "failed");
+    send(fetch(&foreign), StatusCode::NOT_FOUND).await;
+
+    let cursor: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(resume).unwrap()).unwrap();
+    let legacy_cursor = |id: &str| URL_SAFE_NO_PAD.encode(json!([id, cursor[1]]).to_string());
+    assert_eq!(cursor[0], canonical);
+    let stream = format!("{old}/events");
+    let missing_epoch = URL_SAFE_NO_PAD
+        .encode(json!([canonical, {"epoch":null,"sequence":0,"terminal":false}]).to_string());
+    send(
+        fetch(&stream).header("last-event-id", missing_epoch),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    send(
+        fetch(&stream).header("last-event-id", legacy_cursor(&foreign)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let resumed = fetch(&stream)
+        .header("last-event-id", legacy_cursor(&old))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), StatusCode::NO_CONTENT);
+    let (next, event) = frame(fetch(&stream), "run.failed").await;
+    assert_eq!(event["run_id"], canonical);
+    let next: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(next).unwrap()).unwrap();
+    assert_eq!(next[0], canonical);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    host.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn replay_stream_and_restart_share_one_admission_and_one_approval() {
     let home = TempDir::new().unwrap();
