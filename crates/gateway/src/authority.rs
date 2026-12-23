@@ -1961,6 +1961,7 @@ impl Shared {
             self.member_session_publication(peer.member, &summary, &["resolve_unknown_turn"], || {
                 next.persist(&session.writer, Some(&history)).map_err(RpcError::internal)
             })?;
+            self.readiness.settled_reply(&sid);
             engine.accept_committed_history(history.clone());
             view.history = history;
             view.authority = next;

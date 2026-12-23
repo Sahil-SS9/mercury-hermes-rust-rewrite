@@ -4450,6 +4450,7 @@ impl Shared {
                 // session until the owner reopens and reconciles it: the reopen
                 // marks the started receipt unknown instead of retrying the turn.
                 let cause = storage_notice::cause(&error);
+                self.readiness.unsaved_reply(&id, cause);
                 eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
                 view.authority.mark_members_unknown(&settled);
                 view.current_admission = None;
