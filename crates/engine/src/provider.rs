@@ -2078,10 +2078,7 @@ impl Provider {
             crate::attachment::omit_audio(&mut messages, reason);
         }
         let mut body = self.stream_body(&messages, tools)?;
-        self.apply_generation_options(&mut body)?;
-        if self.persistent_turn(tools) {
-            responses_reasoning::enable_persistent(&mut body)?;
-        }
+        self.prepare_generation(&mut body, tools)?;
         let keep_items = self.protocol == Protocol::Responses;
         if self.keeps_response_reasoning() {
             body["include"] = json!(["reasoning.encrypted_content"]);
@@ -2103,7 +2100,7 @@ impl Provider {
                 let retry = Provider::build(self.config.clone(), retry_options, true)?;
                 let keep_items = retry.protocol == Protocol::Responses;
                 let mut retry_body = retry.stream_body(&messages, tools)?;
-                retry.apply_generation_options(&mut retry_body)?;
+                retry.prepare_generation(&mut retry_body, tools)?;
                 if retry.keeps_response_reasoning() {
                     retry_body["include"] = json!(["reasoning.encrypted_content"]);
                 }
@@ -2213,6 +2210,28 @@ impl Provider {
             _ => Protocol::OpenAi,
         };
         (protocol != self.protocol).then_some(protocol)
+    }
+
+    fn prepare_generation(&self, body: &mut Value, tools: &[Value]) -> Result<()> {
+        self.apply_generation_options(body)?;
+        if self.persistent_turn(tools) {
+            responses_reasoning::enable_persistent(body)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_request_wire<'a>(
+        &self,
+        body: &'a mut Value,
+        compact: &'a mut Option<checkpoints::Attempt>,
+        replay: Option<&str>,
+        scope: &str,
+        credential: &RequestCredential,
+    ) -> Result<&'a Value> {
+        self.revalidate_replay(body, compact, replay, scope, credential)?;
+        let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+        responses_reasoning::check_input_deadline(&wire["input"], (self.clock)())?;
+        Ok(wire)
     }
 
     pub(crate) fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
@@ -2654,9 +2673,7 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
-            self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
-            let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
-            responses_reasoning::check_input_deadline(&wire["input"], (self.clock)())?;
+            let wire = self.prepare_request_wire(body, &mut compact, replay, &scope, &credential)?;
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
