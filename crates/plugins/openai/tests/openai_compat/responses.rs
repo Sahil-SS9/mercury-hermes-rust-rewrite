@@ -74,24 +74,72 @@ fn post(gateway: &RunningGateway, path: &str) -> RequestBuilder {
     http()
         .post(format!("{}{path}", gateway.http_url()))
         .bearer_auth(gateway.token())
+        .timeout(Duration::from_secs(30))
 }
 
 fn get(gateway: &RunningGateway, path: &str) -> RequestBuilder {
     http()
         .get(format!("{}{path}", gateway.http_url()))
         .bearer_auth(gateway.token())
+        .timeout(Duration::from_secs(30))
 }
 
 async fn send(request: RequestBuilder, expected: StatusCode) -> Value {
-    let response = request
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .unwrap();
+    let response = request.send().await.unwrap();
     let status = response.status();
     let body: Value = response.json().await.unwrap();
     assert_eq!(status, expected, "{body}");
     body
+}
+
+// A broken observer can keep sending empty events without ever closing.
+// Bound fixture output as well as request time, including before a provider gate opens.
+struct FixtureStream {
+    response: reqwest::Response,
+    bytes: Vec<u8>,
+}
+
+impl FixtureStream {
+    fn new(response: reqwest::Response) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        Self {
+            response,
+            bytes: Vec::new(),
+        }
+    }
+
+    async fn read_chunk(&mut self) -> bool {
+        let Some(chunk) = self.response.chunk().await.unwrap() else {
+            return false;
+        };
+        assert!(
+            self.bytes.len() + chunk.len() <= 64 * 1024,
+            "fixture stream exceeded 64 KiB"
+        );
+        self.bytes.extend_from_slice(&chunk);
+        true
+    }
+
+    async fn expect_text(&mut self, text: &str) {
+        timeout(Duration::from_secs(10), async {
+            while !String::from_utf8_lossy(&self.bytes).contains(text) {
+                assert!(self.read_chunk().await, "stream ended before {text:?}");
+            }
+        })
+        .await
+        .expect("first text was buffered behind the provider gate");
+    }
+
+    async fn finish(mut self) -> String {
+        while self.read_chunk().await {}
+        String::from_utf8(self.bytes).unwrap()
+    }
 }
 
 fn data(frames: &str) -> Vec<Value> {
@@ -175,6 +223,41 @@ async fn responses_bind_session_payload_and_profile_across_restart() {
 }
 
 #[tokio::test]
+async fn retrieval_stream_replays_the_stored_response_without_another_turn() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let stored = send(
+        post(&gateway, "/v1/responses").json(&json!({"input":"retrieve this"})),
+        StatusCode::OK,
+    )
+    .await;
+    let path = format!("/v1/responses/{}", stored["id"].as_str().unwrap());
+    let retrieve = |query: &str| get(&gateway, &format!("{path}?{query}"));
+    assert_eq!(send(retrieve("stream=false"), StatusCode::OK).await, stored);
+    let response = retrieve("stream=true").send().await.unwrap();
+    assert_eq!(
+        response.headers()[SESSION_HEADER],
+        stored["mercury"]["session_id"].as_str().unwrap()
+    );
+    let frames = FixtureStream::new(response).finish().await;
+    let events = data(&frames);
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[0]["response"]["id"], stored["id"]);
+    let text: String = events
+        .iter()
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(text, REPLY);
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert_eq!(events.last().unwrap()["response"], stored);
+    let invalid = send(retrieve("stream=invalid"), StatusCode::BAD_REQUEST).await;
+    assert_eq!(invalid["error"]["param"], "query");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn streams_deliver_before_settlement_and_complete_once() {
     for chat in [false, true] {
         let home = TempDir::new().unwrap();
@@ -195,32 +278,17 @@ async fn streams_deliver_before_settlement_and_complete_once() {
             post(&gateway, "/v1/responses")
                 .json(&json!({"input":"incremental sentinel","stream":true}))
         };
-        let mut response = request
+        let response = request
             .header(SESSION_HEADER, session)
-            .timeout(Duration::from_secs(30))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert!(response.headers().contains_key(SESSION_HEADER));
-        assert!(
-            response.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/event-stream")
-        );
-        let mut bytes = Vec::new();
-        timeout(Duration::from_secs(10), async {
-            while !String::from_utf8_lossy(&bytes).contains(FIRST) {
-                bytes.extend(response.chunk().await.unwrap().expect("stream ended early"));
-            }
-        })
-        .await
-        .expect("first text was buffered behind the provider gate");
+        let mut stream = FixtureStream::new(response);
+        stream.expect_text(FIRST).await;
         release.store(true, Ordering::Relaxed);
-        bytes.extend(response.bytes().await.unwrap());
-        let frames = String::from_utf8(bytes).unwrap();
+        let frames = stream.finish().await;
         let events = data(&frames);
         if chat {
             assert_eq!(events[0]["choices"][0]["delta"]["role"], "assistant");
@@ -267,7 +335,9 @@ async fn chat_usage_is_an_opt_in_final_chunk() {
     let request = post(&gateway, "/v1/chat/completions").json(&json!({
         "messages":[{"role":"user","content":"usage"}],"stream":true,
         "stream_options":{"include_usage":true}}));
-    let frames = request.send().await.unwrap().text().await.unwrap();
+    let frames = FixtureStream::new(request.send().await.unwrap())
+        .finish()
+        .await;
     let events = data(&frames);
     let last = events.last().unwrap();
     assert_eq!(last["choices"], json!([]));
@@ -428,12 +498,8 @@ async fn disconnect_during_native_tool_execution_and_replay_only_one_effect() {
     .await
     .unwrap();
     drop(stream);
-    let replay = request(&gateway, true)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .unwrap();
-    let frames = replay.text().await.unwrap();
+    let replay = request(&gateway, true).send().await.unwrap();
+    let frames = FixtureStream::new(replay).finish().await;
     assert!(!frames.contains("fixture-marker.txt"));
     let events = data(&frames);
     assert_eq!(
@@ -502,7 +568,7 @@ async fn queued_responses_keep_individual_answers_and_usage() {
         assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
         release.store(true, Ordering::Relaxed);
         for (response, input, count) in pending {
-            let events = data(&response.text().await.unwrap());
+            let events = data(&FixtureStream::new(response).finish().await);
             let completed = &events.last().unwrap()["response"];
             assert_eq!(completed["status"], "completed", "{events:?}");
             assert_eq!(
@@ -534,7 +600,7 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
             .json(&json!({"input":"narrated approval","background":true,"stream":stream}))
             .timeout(Duration::from_secs(45))
     };
-    let mut response = request(&gateway, true).send().await.unwrap();
+    let response = request(&gateway, true).send().await.unwrap();
     let session = response.headers()[SESSION_HEADER]
         .to_str()
         .unwrap()
@@ -543,17 +609,10 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
         .to_str()
         .unwrap()
         .to_owned();
-    let mut bytes = Vec::new();
-    timeout(Duration::from_secs(10), async {
-        while !String::from_utf8_lossy(&bytes).contains("checking fixture now") {
-            bytes.extend(response.chunk().await.unwrap().unwrap());
-        }
-    })
-    .await
-    .unwrap();
+    let mut stream = FixtureStream::new(response);
+    stream.expect_text("checking fixture now").await;
     approve_marker(&gateway, &session, &admission).await;
-    bytes.extend(response.bytes().await.unwrap());
-    let frames = String::from_utf8(bytes).unwrap();
+    let frames = stream.finish().await;
     assert!(!frames.contains("fixture-marker.txt"));
     let events = data(&frames);
     let completed = &events.last().unwrap()["response"];
@@ -565,7 +624,9 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
     assert_eq!(items.len(), 4, "{completed}");
     assert_eq!(items[0]["content"][0]["text"], "checking fixture now");
     assert_eq!(items[1]["content"][0]["text"], REPLY);
-    assert_ne!(items[0]["id"], items[1]["id"]);
+    let run = completed["mercury"]["run_id"].as_str().unwrap();
+    assert_eq!(items[0]["id"], format!("msg_{run}"));
+    assert_eq!(items[1]["id"], format!("msg_{run}_1"));
     assert_eq!(completed["output"], json!(items));
     let path = format!("/v1/responses/{}", completed["id"].as_str().unwrap());
     assert_eq!(send(get(&gateway, &path), StatusCode::OK).await, *completed);
@@ -576,13 +637,9 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
         send(request(&gateway, false), StatusCode::OK).await,
         *completed
     );
-    let frames = request(&gateway, true)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let frames = FixtureStream::new(request(&gateway, true).send().await.unwrap())
+        .finish()
+        .await;
     let replay = data(&frames);
     assert_eq!(replay.last().unwrap()["response"], *completed);
     assert_eq!(

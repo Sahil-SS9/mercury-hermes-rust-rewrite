@@ -44,12 +44,12 @@ impl Provider {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let observed_bodies = Arc::clone(&bodies);
         let task = tokio::spawn(async move {
+            type ProviderState = (Arc<AtomicUsize>, Arc<Mutex<Vec<Value>>>, Arc<AtomicBool>);
+
             async fn complete(
-                axum::extract::State((requests, bodies, release)): axum::extract::State<(
-                    Arc<AtomicUsize>,
-                    Arc<Mutex<Vec<Value>>>,
-                    Arc<AtomicBool>,
-                )>,
+                axum::extract::State((requests, bodies, release)): axum::extract::State<
+                    ProviderState,
+                >,
                 Json(request): Json<Value>,
             ) -> Response {
                 requests.fetch_add(1, Ordering::Relaxed);
@@ -717,7 +717,10 @@ async fn default_profile_has_no_inbound_adapter() {
         client.post(format!("{}/v1/chat/completions", gateway.http_url())),
         client.post(format!("{}/v1/responses", gateway.http_url())),
         client.get(format!("{}/v1/responses/resp_missing", gateway.http_url())),
-        client.post(format!("{}/v1/responses/resp_missing/cancel", gateway.http_url())),
+        client.post(format!(
+            "{}/v1/responses/resp_missing/cancel",
+            gateway.http_url()
+        )),
     ] {
         assert_eq!(
             request
@@ -758,10 +761,7 @@ async fn continued_chat_uses_saved_model_after_profile_switch() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let sid = first.headers()[SESSION_HEADER]
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let sid = first.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
     assert!(provider.provider_messages().contains("second"));
     gateway.shutdown().await.unwrap();
 
@@ -846,10 +846,7 @@ async fn keyed_retries_restore_saved_model_before_validation() {
             .unwrap()
             .error_for_status()
             .unwrap();
-        let sid = first.headers()[SESSION_HEADER]
-            .to_str()
-            .unwrap()
-            .to_owned();
+        let sid = first.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
         saved.push((key, model, sid));
     }
     gateway.shutdown().await.unwrap();

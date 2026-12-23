@@ -247,9 +247,7 @@ fn validates_continuation_header() {
             .is_some_and(|id| id == limit)
     );
     for bad in ["../escape", "a/b", "a\\b", ".", "..", &"s".repeat(257)] {
-        let error = continuation_session(&headers(bad))
-            .err()
-            .expect("invalid session");
+        let error = continuation_session(&headers(bad)).expect_err("invalid session");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 }
@@ -268,7 +266,7 @@ fn idempotency_keys_are_trimmed_and_bounded_graphic_ascii() {
             .is_some_and(|key| key == limit)
     );
     for invalid in ["", "   ", "a b", "a\tb", &"k".repeat(129)] {
-        let error = parse(invalid).err().expect("invalid key");
+        let error = parse(invalid).expect_err("invalid key");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.param.as_deref(), Some("Idempotency-Key"));
     }
@@ -309,7 +307,7 @@ async fn json_extraction_preserves_size_media_type_and_syntax_errors() {
             .body(Body::from(body))
             .unwrap();
         let extracted = Json::<Value>::from_request(request, &()).await;
-        let error = completion_body(extracted).err().expect("rejected body");
+        let error = completion_body(extracted).expect_err("rejected body");
         assert_eq!(error.status, status);
         assert_eq!(error.err_type, "invalid_request_error");
         assert_eq!(error.code.as_deref(), Some(code));
