@@ -22,7 +22,8 @@ withdrew and the ones that do not run on this system.
 
 ## Exact contract
 
-The asset and the cache hold the same ten-column table, one row per entry:
+The current cache stores ten columns per entry. The bundled snapshot and older
+nine-column caches omit the final `default` flag, which Mercury reads as false.
 
 | Column | Meaning |
 | --- | --- |
@@ -112,8 +113,11 @@ checkpoint in the table above.
 
 - A fetched catalog that does not parse leaves the cached copy and the pins in place and reports
   `catalog_error`; nothing is installed from a catalog that failed to read.
-- An unchanged catalog costs one conditional request: the stored `etag` is sent and a `304` keeps the
-  cache.
+- Mercury sends the stored `etag` only when every cached row has platform data
+  and a boolean default flag. A `304` then keeps the cache.
+- With a nine-column cache, the plugin page still shows installed entries even
+  if the bundled snapshot lacks them. Refresh requests the full catalog until
+  one succeeds. A cache without platform data falls back to the bundled snapshot.
 - An empty catalog is rejected rather than stored, because it would hide every plugin.
 - A failed update leaves the existing installation in place and does not stop the plugins after it.
 
@@ -121,7 +125,8 @@ checkpoint in the table above.
 
 `crates/engine/src/plugins/updates.rs` tests the published catalog default flag: only `official`
 and `verified` entries marked `default: true` are defaults, the flag survives the cache round trip,
-and a cache written before the column is replaced. The desktop test
+and a failed refresh leaves a plugin found only in a nine-column cache visible
+so the user can still disable and remove it. The desktop test
 `an_installed_catalog_default_leaves_the_market_but_keeps_its_installed_controls` and the gateway
 test `a_hub_row_reports_whether_its_catalog_entry_is_a_default` guard the surfaces.
 

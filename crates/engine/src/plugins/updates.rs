@@ -98,17 +98,22 @@ fn text(row: &[Value], i: usize) -> String { row.get(i).and_then(Value::as_str).
 
 /// Parse a gzipped catalog, keeping only rows `install` would accept. Rows for every system stay in;
 /// [`catalog`] leaves out the ones that do not run here.
-pub fn parse(gz: &[u8]) -> Result<Vec<Row>> { parse_table(gz).map(|(rows, _)| rows) }
+pub fn parse(gz: &[u8]) -> Result<Vec<Row>> { parse_table(gz).map(|table| table.rows) }
 
-/// The rows, and whether every row records its platforms and catalog-default flag (the ninth
-/// and tenth columns). A cache written before those columns existed cannot say which systems
-/// its rows run on or which entries are defaults.
-fn parse_table(gz: &[u8]) -> Result<(Vec<Row>, bool)> {
+/// Platform data lets us display a cache safely. Reusing its ETag also requires default flags.
+struct CatalogTable {
+    rows: Vec<Row>,
+    has_platforms: bool,
+    has_defaults: bool,
+}
+
+fn parse_table(gz: &[u8]) -> Result<CatalogTable> {
     let mut json = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(GzDecoder::new(gz), MAX_CATALOG_BYTES as u64 + 1), &mut json).context("The plugin catalog is not gzip")?;
     ensure!(json.len() <= MAX_CATALOG_BYTES, "The plugin catalog is too large");
     let rows: Vec<Vec<Value>> = serde_json::from_slice(&json).context("The plugin catalog is not a list of rows")?;
-    let complete = rows.iter().all(|row| row.len() > 9);
+    let has_platforms = rows.iter().all(|row| row.get(8).is_some());
+    let has_defaults = rows.iter().all(|row| row.get(9).is_some_and(Value::is_boolean));
     let rows: Vec<Row> = rows.iter().map(|r| Row {
         name: text(r, 0), description: text(r, 1), category: text(r, 2), url: text(r, 3),
         entry: CatalogEntry { name: text(r, 0), title: text(r, 4), repo: text(r, 5), sha: text(r, 6), subdir: text(r, 7) },
@@ -116,7 +121,7 @@ fn parse_table(gz: &[u8]) -> Result<(Vec<Row>, bool)> {
         default: r.get(9).and_then(Value::as_bool).unwrap_or(false),
     }).filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok()).collect();
     ensure!(!rows.is_empty(), "The plugin catalog has no plugins");
-    Ok((rows, complete))
+    Ok(CatalogTable { rows, has_platforms, has_defaults })
 }
 
 /// The operating system names the catalog's `platforms` lists use.
@@ -175,12 +180,10 @@ fn encode(rows: &[Row]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
-/// The fetched copy, if it records every row's platforms and catalog-default flag. One written
-/// before those columns (by an older release, or on another system and carried here in a profile
-/// export) is not used: the bundled catalog stands in and the next refresh downloads the whole
-/// catalog again.
-fn cached(root: &Path) -> Option<Vec<Row>> {
-    fs::read(cache(root)).ok().and_then(|bytes| parse_table(&bytes).ok()).and_then(|(rows, complete)| complete.then_some(rows))
+/// Keep installed plugins visible offline when an older cache only lacks default flags.
+/// A cache without platforms could offer plugins for a different system after a profile move.
+fn cached(root: &Path) -> Option<CatalogTable> {
+    fs::read(cache(root)).ok().and_then(|bytes| parse_table(&bytes).ok()).filter(|table| table.has_platforms)
 }
 
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
@@ -189,7 +192,7 @@ fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.js
 /// the plugins the catalog has since withdrawn or that do not run on this system.
 pub fn catalog(root: &Path) -> Vec<Row> {
     let withdrawn = status(root).withdrawn;
-    let rows = cached(root).unwrap_or_else(bundled);
+    let rows = cached(root).map(|table| table.rows).unwrap_or_else(bundled);
     rows.into_iter().filter(|row| row.runs_here() && !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
 
@@ -337,8 +340,8 @@ fn apply_catalog(profile: &(impl ProfileTarget + ?Sized), fetched: Result<Fetche
     Ok(status)
 }
 
-/// Refresh the catalog and move installed plugins to its pins. Without a cached copy the whole
-/// catalog is fetched; otherwise an unchanged catalog costs one conditional request.
+/// Refresh the catalog and move installed plugins to its pins. Only a complete cached copy
+/// can use a conditional request. Missing or older caches require a full download.
 pub async fn run(profile: impl ProfileTarget + Clone + Send + 'static) -> Result<Status> {
     run_with_fetch(profile, async |etag| fetch(etag.as_deref()).await).await
 }
@@ -373,11 +376,11 @@ async fn run_with_fetch(
         }
     }
 
-    // Without a usable cache an unchanged answer would leave nothing to read, so fetch it whole.
+    // An unchanged answer would leave an older cache without default flags indefinitely.
     let target = profile.clone();
     let etag = tokio::task::spawn_blocking(move || -> Result<_> {
         let write = target.lock_for_write()?;
-        Ok(if cached(write.root).is_some() { status(write.root).etag } else { None })
+        Ok(if cached(write.root).is_some_and(|table| table.has_defaults) { status(write.root).etag } else { None })
     }).await??;
     let fetched = fetch_catalog(etag).await;
     tokio::task::spawn_blocking(move || {
@@ -487,14 +490,47 @@ mod tests {
         assert!(!cached.iter().find(|row| row.name == "community-default").unwrap().default);
     }
 
-    #[test]
-    fn a_cache_written_before_catalog_defaults_is_replaced_by_the_bundled_catalog() {
+    #[tokio::test]
+    async fn a_cache_without_defaults_keeps_installed_controls_after_a_failed_refresh() {
         let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let name = "offline-only";
+        assert!(!offered_here().iter().any(|row| row.name == name));
         let older = gz(serde_json::json!([
-            ["shipped", "", "", "", "Shipped", "https://github.com/a/b", sha('a'), "", []],
+            [name, "", "", "", "Offline only", "https://github.com/a/b", sha('a'), "", []],
         ]));
-        store_catalog(home.path(), &older).unwrap();
-        assert_eq!(catalog(home.path()), offered_here(), "a nine-column cache lacks the default flag and is not used");
+        store_catalog(root, &older).unwrap();
+        save_status(root, &Status { etag: Some("\"old\"".into()), ..Status::default() }).unwrap();
+        write_installed(root, &[record(name, &sha('a'), true)]);
+        fs::create_dir_all(dir(root).join(name)).unwrap();
+        let before = catalog(root);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].name, name);
+        assert!(!before[0].default);
+
+        let failed = run_with_fetch(root.to_owned(), async |etag| {
+            assert_eq!(etag, None, "the next request needs the full catalog");
+            Err(anyhow::anyhow!("offline"))
+        }).await.unwrap();
+        assert!(failed.catalog_error.is_some());
+        let rows = catalog(root);
+        assert_eq!(rows, before);
+        assert!(installed(root).unwrap()[0].enabled);
+        super::super::set_enabled(root, &rows[0].name, false).unwrap();
+        assert!(!installed(root).unwrap()[0].enabled);
+        super::super::uninstall(root, &rows[0].name).unwrap();
+        assert!(installed(root).unwrap().is_empty());
+        assert!(!dir(root).join(name).exists());
+
+        let body = live(serde_json::json!([{
+            "name": name, "repo": "https://github.com/a/b", "sha": sha('a'), "tier": "verified", "default": true
+        }]), serde_json::json!([]));
+        let recovered = run_with_fetch(root.to_owned(), async move |etag| {
+            assert_eq!(etag, None, "a failed request must not revive the old validator");
+            Ok(Fetched::Changed { body, etag: Some("\"new\"".into()) })
+        }).await.unwrap();
+        assert_eq!(recovered.etag.as_deref(), Some("\"new\""));
+        assert!(catalog(root)[0].default);
     }
 
     #[test]

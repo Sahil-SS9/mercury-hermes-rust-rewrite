@@ -1271,6 +1271,21 @@ mod catalog_tests {
     }
 
     #[test]
+    fn an_offline_installed_plugin_without_a_default_flag_keeps_its_remove_button() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.capabilities.plugin_catalog = vec![row("offline-only", 'a', "Offline only")];
+            app.capabilities.plugin_updates.catalog_error = Some("offline".into());
+            app.capabilities.plugins_installed = vec![mercury_engine::plugins::Installed {
+                name: "offline-only".into(), sha: 'a'.to_string().repeat(40), enabled: true, ..Default::default()
+            }];
+            let _ = update(&mut app, Action::PluginsInstalledOnly(true));
+            let messages = crate::interaction_tests::click_label(plugins(&app), "Remove");
+            assert!(matches!(messages.as_slice(), [Message::Capability(Action::PluginRemove(name))] if name == "offline-only"), "{messages:?}");
+        });
+    }
+
+    #[test]
     fn a_confirmed_review_installs_only_the_revision_that_was_shown() {
         let reviewed = row("kit", 'a', "");
         let same = [row("kit", 'a', "")];
