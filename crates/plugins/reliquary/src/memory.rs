@@ -1,7 +1,7 @@
 //! Capture, processing and retrieval against a mounted Reliquary profile.
 use super::hosted::{GeneralDecisionCompletion, HostedRuntime};
 use super::switchboard::{ModelSlot, general_decision_route, switchboard_config};
-use crate::storage::{Enrollment, Topology};
+use crate::storage::{Enrollment, RegisteredTopology, Topology};
 use crate::{CopiedMessage, CopiedRole};
 use anyhow::{Context, Result, ensure};
 use mercury_engine::{
@@ -187,7 +187,7 @@ impl EmbeddedMemory {
         home: PathBuf,
         directory: PathBuf,
         enrollment: Enrollment,
-        topology: Topology,
+        RegisteredTopology { topology, settings }: RegisteredTopology,
         managed_projects: Option<Vec<Project>>,
         lease: File,
     ) -> Result<Self> {
@@ -198,7 +198,6 @@ impl EmbeddedMemory {
             let primary = topology.main_rel;
             gateway.set_perception_owner_guard(Arc::new(move |owner| owner == primary))?;
         }
-        let settings = ProfileSettings::load(&home)?;
         let ego = settings.memory_ego_enabled;
         let phy_perception =
             settings.memory_phy_perception_enabled && general_decision_route(&home)?.is_some();
