@@ -242,6 +242,44 @@ fn message(id: &str, text: &str) -> Value {
     json!({"message":{"role":"ROLE_USER", "messageId":id, "parts":[{"text":text}]}})
 }
 
+#[cfg(feature = "openai-server")]
+#[tokio::test]
+async fn peer_card_and_inbound_models_share_the_single_profile_listener() {
+    let model = LocalModel::start().await;
+    let receiver = Receiver::start(&model).await;
+    let home = receiver.home.path();
+    assert!(receiver.host.stop_profile(home).await.unwrap());
+    let mut config = model.config(home);
+    config.inbound_adapter = Some(mercury_openai_plugin::adapter());
+    let gateway = mercury_gateway::Gateway::start(config).await.unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let base = gateway.http_url();
+    let card: Value = http
+        .get(format!("{base}{CARD}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(card["supportedInterfaces"][0]["url"], format!("{base}/a2a"));
+    let models: Value = http
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(gateway.token())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["data"][0]["id"], "a2a-fixture");
+    gateway.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn inbound_requires_an_enabled_profile_bearer_context_and_supported_skill() {
     let model = LocalModel::start().await;
