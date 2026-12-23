@@ -49,12 +49,16 @@ fn check_destination(source: &Path, root: &Path) -> Result<()> {
         root.try_exists()? || !root.components().any(|part| part == Component::ParentDir),
         "Use a resolved destination directory without missing components before '..'"
     );
-    let destination = root.join(mercury_engine::db::FILE);
-    if destination.try_exists()? {
+    // SQLite can touch a sidecar even on the first open of a new database.
+    for name in mercury_engine::db::LIVE_DATABASE_FILES {
+        let destination = root.join(name);
+        if !destination.try_exists()? {
+            continue;
+        }
         ensure!(
             !same_file::is_same_file(source, &destination)
-                .context("Could not compare the history file and destination database")?,
-            "The history file and destination database must be different files"
+                .context("Could not compare the history file and destination database files")?,
+            "The history file must be separate from the destination profile's {name}"
         );
     }
     Ok(())
@@ -137,12 +141,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_destination_cannot_alias_or_modify_the_history_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let source = root.join(mercury_engine::db::FILE);
-        Connection::open(&source)
+    fn write_history(source: &Path) {
+        Connection::open(source)
             .unwrap()
             .execute_batch(
                 "
@@ -153,16 +153,25 @@ mod tests {
         ",
             )
             .unwrap();
+    }
+
+    fn import(path: &Path, destination: &Path) -> Result<BatchImportReport> {
+        execute(Options {
+            source: Some(path.to_owned()),
+            root: Some(destination.to_owned()),
+            ..Options::default()
+        })
+    }
+
+    #[test]
+    fn the_destination_cannot_alias_or_modify_the_history_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join(mercury_engine::db::FILE);
+        write_history(&source);
         let original = std::fs::read(&source).unwrap();
         let alias = root.join("alias.db");
         std::fs::hard_link(&source, &alias).unwrap();
-        let import = |path: &Path, destination: &Path| {
-            execute(Options {
-                source: Some(path.to_owned()),
-                root: Some(destination.to_owned()),
-                ..Options::default()
-            })
-        };
         let child = root.join("child");
         std::fs::create_dir(&child).unwrap();
         for (path, destination) in [
@@ -192,6 +201,50 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn a_new_destination_protects_existing_sidecars_and_their_aliases() {
+        for name in [
+            "mercury.db-wal",
+            "mercury.db-shm",
+            "mercury.db-journal",
+            "mercury.db.setup",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let sidecar = root.join(name);
+            write_history(&sidecar);
+            let original = std::fs::read(&sidecar).unwrap();
+            let alias = root.join("state.db");
+            std::fs::hard_link(&sidecar, &alias).unwrap();
+            for source in [&sidecar, &alias] {
+                let error = import(source, root)
+                    .err()
+                    .expect("must reject a live database file");
+                assert!(error.to_string().contains(name), "{error:#}");
+                assert_eq!(std::fs::read(&sidecar).unwrap(), original, "{name}");
+                assert_eq!(std::fs::read(&alias).unwrap(), original);
+                assert!(!root.join(mercury_engine::db::FILE).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_database_names_are_valid_import_sources() {
+        for name in [
+            "mercury.db-wal.backup",
+            "other.db-journal",
+            "mercury.db-copy",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join(name);
+            write_history(&source);
+            let original = std::fs::read(&source).unwrap();
+            let report = import(&source, temp.path()).unwrap();
+            assert_eq!((report.imported, report.failed), (1, 0), "{name}");
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+        }
     }
 
     #[test]

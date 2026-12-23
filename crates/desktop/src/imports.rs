@@ -130,7 +130,8 @@ impl ImportPanel {
         library: Option<Library>,
         project_id: Option<String>,
     ) -> (Task<Message>, Option<SessionSummary>) {
-        if self.busy() && !matches!(message, Message::FileChosen(_) | Message::Loaded(_) | Message::Imported(_)) {
+        // A running copy owns its original query. Search edits filter the next selection.
+        if self.busy() && !matches!(message, Message::FileChosen(_) | Message::Loaded(_) | Message::Imported(_) | Message::Search(_)) {
             return (Task::none(), None);
         }
         match message {
@@ -554,6 +555,21 @@ fn matching_tips<'a>(chats: &'a [Vec<UpstreamSession>], query: &str) -> Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searching_during_a_copy_leaves_the_copy_running() {
+        let mut panel = ImportPanel {
+            working: Some("Copying"),
+            query: "first".into(),
+            ..Default::default()
+        };
+        let (task, selected) = panel.update(Message::Search("second".into()), None, None);
+        assert_eq!(panel.query, "second");
+        assert_eq!(panel.working, Some("Copying"));
+        assert!(panel.source.is_none() && panel.result.is_none());
+        assert_eq!(task.units(), 0);
+        assert!(selected.is_none());
+    }
 
     #[test]
     fn tilde_paths_need_an_absolute_platform_home() {
