@@ -399,7 +399,7 @@ impl Mcp {
         } else {
             let response = self.http(body).context("No transport")?.send().await?;
             let Transport::Http(http) = &mut self.transport else { bail!("No HTTP transport") };
-            http.check_status(method, response.status())?;
+            let response = http.check_response(method, response).await?;
             if method == "initialize" {
                 http.session = response.headers().get("Mcp-Session-Id")
                     .map(|header| header.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
