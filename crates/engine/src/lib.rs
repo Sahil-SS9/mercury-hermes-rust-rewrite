@@ -1312,7 +1312,7 @@ impl Session {
                     if let Entry::Assistant { continuation, .. } = entry
                         && continuation.as_ref().is_some_and(|saved| saved.route == route)
                     {
-                        history::ProviderContinuation::clear_reasoning(continuation);
+                        history::ProviderContinuation::clear_reasoning(continuation, true);
                     }
                 }
             }
