@@ -191,7 +191,7 @@ impl Telegram {
                             Box::pin(async move {
                                 let update = serde_json::from_slice(&body)
                                     .map_err(|_| GatewayError::Invalid)?;
-                                handler.process_batch(&ingress, &[update], false, &cancel).await
+                                handler.process(&ingress, &update, false, &cancel).await
                             })
                         }),
                     )
@@ -393,13 +393,24 @@ impl Telegram {
                 Err(error) => return connection_failure(error),
             };
             let polled_at = now();
-            if let Err(error) = self.process_batch(ingress, &updates, true, cancel).await {
-                return gateway_failure(error);
+            // A malformed identity breaks the proven prefix. Its successors
+            // must wait for another delivery of the batch.
+            let mut delivered = None;
+            for update in updates {
+                let Some(id) = updates::id(&update)
+                    .filter(|id| delivered.is_none_or(|previous| *id >= previous))
+                else {
+                    return ConnectionFailure::Retryable;
+                };
+                if let Err(error) = self.process(ingress, &update, true, cancel).await {
+                    return gateway_failure(error);
+                }
+                delivered = Some(id);
             }
             if let Err(error) = coverage.commit(ingress, Some(polled_at)).await {
                 return gateway_failure(error);
             }
-            if updates.is_empty() {
+            if delivered.is_none() {
                 tokio::select! {
                     _ = cancel.cancelled() => return ConnectionFailure::Stopped,
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -408,39 +419,15 @@ impl Telegram {
         }
     }
 
-    async fn process_batch(
-        &self,
-        ingress: &Ingress,
-        updates: &[Value],
-        polling: bool,
-        cancel: &CancellationToken,
-    ) -> Result<(), GatewayError> {
-        // A stop already in this poll must reach intake before media can
-        // seal an earlier album, even if a role lookup outlasts its window.
-        // Each update still commits its own checkpoint. Release the lock
-        // before waiting for another poll or downloading any files.
-        let _serial = self.0.intake.lock().await;
-        let mut delivered = None;
-        for update in updates {
-            // A malformed identity breaks the proven prefix. Its successors
-            // must wait for another delivery of the batch.
-            let id = updates::id(update)
-                .filter(|id| delivered.is_none_or(|previous| *id >= previous))
-                .ok_or(GatewayError::Invalid)?;
-            self.process(ingress, update, id, polling, cancel).await?;
-            delivered = Some(id);
-        }
-        Ok(())
-    }
-
     async fn process(
         &self,
         ingress: &Ingress,
         update: &Value,
-        update_id: i64,
         polling: bool,
         cancel: &CancellationToken,
     ) -> Result<(), GatewayError> {
+        let update_id = updates::id(update).ok_or(GatewayError::Invalid)?;
+        let _serial = self.0.intake.lock().await;
         let (previous, mut checkpoint) = cursor(ingress).await?;
         checkpoint.record(update_id, polling, now());
         let event_id = format!("telegram-update-{}-{update_id}", checkpoint.epoch);

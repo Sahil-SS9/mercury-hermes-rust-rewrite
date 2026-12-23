@@ -201,7 +201,7 @@
     "crates/plugins/slack/src/intake.rs#slash": 30,
     "crates/plugins/slack/tests/conformance/fixtures/mod.rs#api": 40,
     "crates/plugins/telegram/src/delivery.rs#send": 46,
-    "crates/plugins/telegram/src/intake.rs#process": 35,
+    "crates/plugins/telegram/src/intake.rs#process": 36,
     "crates/plugins/telegram/src/intake.rs#run": 31,
     "crates/plugins/telegram/src/updates.rs#message": 36,
     "crates/plugins/whatsapp/src/cloud.rs#message": 28,

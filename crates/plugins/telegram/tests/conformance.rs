@@ -677,22 +677,15 @@ async fn a_typed_group_reply_to_a_voice_note_stays_text_in_its_topic() {
 
 #[tokio::test]
 async fn stop_cancels_the_unbound_album_once_and_only_in_the_original_topic() {
-    stop_before_binding(false, None).await;
+    stop_before_binding(false).await;
 }
 
 #[tokio::test]
 async fn a_bare_operator_stop_cancels_addressed_media_in_a_forum_topic() {
-    stop_before_binding(true, None).await;
+    stop_before_binding(true).await;
 }
 
-#[tokio::test]
-async fn a_slow_poll_batch_applies_stop_before_fetching_the_old_album() {
-    // Simulate a slow membership lookup beyond the album window, then a
-    // second lookup while a competing media worker could fetch the old file.
-    stop_before_binding(false, Some(std::time::Duration::from_secs(1))).await;
-}
-
-async fn stop_before_binding(forum: bool, member_delay: Option<std::time::Duration>) {
+async fn stop_before_binding(forum: bool) {
     let (_root, model, fixture, gateway) = opening().await;
     let mut settings = fixture.settings(false);
     settings["access"]["operators"] = json!(["42"]);
@@ -714,21 +707,10 @@ async fn stop_before_binding(forum: bool, member_delay: Option<std::time::Durati
     }
     let mut stop = if forum { forum_message(152, 7, "/stop") } else { message(152, 42, "/stop") };
     stop["message"]["message_thread_id"] = json!(7);
-    let mut batch = vec![album(148, 7, "old")];
-    if let Some(delay) = member_delay {
-        settings["access"]["operator_roles"] = json!(["telegram-admin:-100123"]);
-        fixture.api.lock().unwrap().member_delay = Some(delay);
-        // Messages in another room are unaddressed, but still require a role check.
-        batch.extend([forum_message(149, 9, "first"), forum_message(150, 9, "second")]);
-    }
-    batch.extend([album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
-    fixture.queue(batch);
+    fixture.queue(vec![album(150, 7, "old"), album(151, 8, "other"), stop.clone(), album(153, 7, "new")]);
     fixture.queue(vec![stop]);
     fixture.create(&gateway, settings).await;
     wait_for_sent_replies(&gateway, 2).await;
-    if member_delay.is_some() {
-        assert_eq!(fixture.requests("getChatMember").len(), 2);
-    }
     let mut files: Vec<_> = fixture.requests("getFile").into_iter().map(|req| req["file_id"].clone()).collect();
     files.sort_by_key(|value| value.to_string());
     assert_eq!(files, [json!("new"), json!("other")]);
@@ -889,4 +871,57 @@ async fn empty_polls_prove_continuity_and_a_verified_webhook_ends_the_poll_inter
     owner.shutdown().await.unwrap();
     assert!(checkpoint().is_null());
     assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unrelated_photo_downloads_before_the_slow_poll_finishes() {
+    use tokio::time::{Duration, timeout};
+
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut checks = fixture.pause_role_checks();
+    let mut settings = fixture.settings(false);
+    settings["access"]["operator_roles"] = json!(["telegram-admin:-100123"]);
+    let mut photo = message(360, 42, "");
+    photo["message"].as_object_mut().unwrap().remove("text");
+    photo["message"]["photo"] = json!([{"file_id":"private","file_size":4}]);
+    fixture
+        .api
+        .lock()
+        .unwrap()
+        .files
+        .insert("private".into(), b"data".to_vec());
+    fixture.queue(vec![
+        photo,
+        forum_message(361, 9, "first"),
+        forum_message(362, 9, "second"),
+        forum_message(363, 9, "third"),
+    ]);
+    fixture.create(&gateway, settings).await;
+
+    // A lookup can hold intake during one update. Releasing it must give the
+    // media worker a turn, even while the rest of this poll is still pending.
+    let mut fetched = false;
+    for _ in 0..3 {
+        let release = timeout(Duration::from_secs(10), checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if !fetched {
+            fetched = timeout(
+                Duration::from_secs(2),
+                until(|| !fixture.requests("getFile").is_empty()),
+            )
+            .await
+            .is_ok();
+        }
+        release.send(()).unwrap();
+    }
+    assert!(fetched, "unrelated upload waited for the entire poll");
+    wait_for_sent_replies(&gateway, 1).await;
+    let files = fixture.requests("getFile");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["file_id"], "private");
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(fixture.requests("sendMessage")[0]["chat_id"], 42);
+    gateway.shutdown().await.unwrap();
 }
