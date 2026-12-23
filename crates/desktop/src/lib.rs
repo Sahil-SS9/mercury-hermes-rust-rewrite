@@ -2257,7 +2257,9 @@ impl Mercury {
                 #[cfg(target_os="macos")]
                 if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(crate::tr_format!("Could not save window position: {error}", "无法保存窗口位置：{error}", "無法儲存視窗位置：{error}"));}}
                 if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); return Task::none(); }
-                if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
+                let current = self.save_draft();
+                let pending = self.draft_outbox.flush();
+                if let Err(error) = current.and(pending) { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 accounts::sign_in::gateway_down(self);
                 self.messaging.shutdown();

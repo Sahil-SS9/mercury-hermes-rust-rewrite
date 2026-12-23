@@ -1037,7 +1037,7 @@ pub(super) enum Update {
     AccessWithdrawn,
     SignedOut,
     Created(Result<String, String>),
-    Submitted(String, Result<Value, String>),
+    Submitted(u64, String, Result<Value, String>),
     SubmissionCancelled(u64),
     Renamed(Result<String, String>),
     Controlled(Result<Value, String>),

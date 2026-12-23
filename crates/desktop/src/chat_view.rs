@@ -119,7 +119,7 @@ pub(super) struct View {
     pub submitting: bool,
     /// Cancels a send still waiting for the gateway's acknowledgement.
     submitting_cancel: Option<CancellationToken>,
-    /// Identifies the active submission so a late cancellation result cannot clear a retry.
+    /// Identifies the active submission so a late completion or cancellation cannot settle a retry.
     submission_generation: u64,
     pub settings_explicit: bool,
     pub(super) held: super::settings_hold::Held,
@@ -208,14 +208,14 @@ fn remove_client_fields(params: &mut Value) {
 }
 
 enum SendOutcome {
-    Finished(String, Result<Value, String>),
+    Finished(u64, String, Result<Value, String>),
     Cancelled(u64),
 }
 
 impl SendOutcome {
     fn into_update(self) -> remote::Update {
         match self {
-            SendOutcome::Finished(id, result) => remote::Update::Submitted(id, result),
+            SendOutcome::Finished(generation, id, result) => remote::Update::Submitted(generation, id, result),
             SendOutcome::Cancelled(generation) => remote::Update::SubmissionCancelled(generation),
         }
     }
@@ -882,11 +882,35 @@ impl Mercury {
             json!({"execution_generation":self.chat.generation}),
         )
     }
+    /// Stop only cancels the local wait: a prompt the gateway already received may still run, so
+    /// the outcome is reported as unconfirmed and the text and submission stay available to retry.
     pub(super) fn cancel_pending_submission(&mut self) -> bool {
         if !self.chat.submitting { return false; }
         if let Some(cancel) = self.chat.submitting_cancel.as_ref() { cancel.cancel(); }
         self.chat.submitting = false;
-        self.note(tr("The request was cancelled."));
+        self.note(tr("Stopped waiting for the reply. The request may still have been sent."));
+        if let Some(id) = self.chat.pending.as_ref().map(|pending| pending.id.clone()) {
+            self.keep_capture_for_retry(&id);
+        }
+        true
+    }
+    /// Keep a rejected or unconfirmed Quick Entry capture so reopening the window offers it for
+    /// retry, in the chat and gateway it was sent to, under the same submission identity.
+    fn keep_capture_for_retry(&mut self, id: &str) -> bool {
+        let Some(pending) = self.chat.pending.as_ref()
+            .filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry) else {
+            return false;
+        };
+        let Some(prompt) = pending.params["text"].as_str().map(str::to_owned) else {
+            return false;
+        };
+        let retry = quick_entry::Retry {
+            prompt,
+            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
+            session: self.current.as_ref().map(|current| current.id.clone()),
+            submission: Some((pending.id.clone(), pending.params.clone())),
+        };
+        self.quick_entry.keep_for_retry(retry);
         true
     }
     pub fn change_pending(&self, sid: String, id: String, action: QueueAction) -> Task<Message> {
@@ -1126,7 +1150,7 @@ impl Mercury {
                     conn.request("prompt.submit", params).await
                 }
             }.await;
-                SendOutcome::Finished(id, result)
+                SendOutcome::Finished(generation, id, result)
                     } => outcome,
                 }
             },
@@ -1649,54 +1673,49 @@ impl Mercury {
                     self.error(e);
                 }
             }
-            Update::Submitted(id, result) => {
-                self.chat.submitting = false;
-                self.chat.submitting_cancel = None;
-                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry)
-                    .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
-                if let Err(e) = result {
-                    // Quick Entry closed when it sent; offer the capture there again.
-                    if let Some((prompt, id, params)) = capture {
-                        self.quick_entry.keep_for_retry(quick_entry::Retry {
-                            prompt,
-                            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
-                            session: self.current.as_ref().map(|current| current.id.clone()),
-                            submission: Some((id, params)),
-                        });
-                    }
-                    self.error(e);
-                    return Task::none();
-                }
-                if capture.is_some() { self.quick_entry.delivered(); }
-                if let Some(pending) = self.chat.pending.take()
-                    && pending.id == id
-                {
-                    let same_files = pending.params
-                        .get("attachments")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]))
-                        == json!(self.draft_files.files);
-                    if pending.origin == Origin::Composer
-                        && pending.params["text"].as_str() == Some(self.composer.text().trim())
-                        && same_files
-                    {
-                        self.composer = text_editor::Content::new();
-                        self.clear_draft_files();
-                        self.advance_draft_epoch();
-                        if let Err(e) = self.save_draft() {
-                            self.error(e);
-                        }
-                    }
-                    self.fresh_draft = false;
-                    if let Some(current) = &self.current {
-                        self.tabs.committed(&current.id);
-                    }
-                    self.save_tabs();
-                    followup = self.follow_submission();
-                }
-            }
+            Update::Submitted(generation, id, result) => return self.submitted_update(generation, id, result),
         }
         followup
+    }
+    /// A submission result settles only the submission that started it. A cancelled send's late
+    /// completion or failure must leave a newer submission's state, draft and banner alone.
+    fn submitted_update(&mut self, generation: u64, id: String, result: Result<Value, String>) -> Task<Message> {
+        if generation != self.chat.submission_generation { return Task::none(); }
+        self.chat.submitting = false;
+        self.chat.submitting_cancel = None;
+        if let Err(e) = result {
+            // Quick Entry closed when it sent; offer the capture there again.
+            self.keep_capture_for_retry(&id);
+            self.error(e);
+            return Task::none();
+        }
+        let capture = self.chat.pending.as_ref()
+            .is_some_and(|pending| pending.id == id && pending.origin == Origin::QuickEntry);
+        if capture { self.quick_entry.delivered(); }
+        let Some(pending) = self.chat.pending.take() else { return Task::none(); };
+        if pending.id != id { return Task::none(); }
+        let same_files = pending.params
+            .get("attachments")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+            == json!(self.draft_files.files);
+        if pending.origin == Origin::Composer
+            && pending.params["text"].as_str() == Some(self.composer.text().trim())
+            && same_files
+        {
+            self.composer = text_editor::Content::new();
+            self.clear_draft_files();
+            self.advance_draft_epoch();
+            if let Err(e) = self.save_draft() {
+                self.error(e);
+            }
+        }
+        self.fresh_draft = false;
+        if let Some(current) = &self.current {
+            self.tabs.committed(&current.id);
+        }
+        self.save_tabs();
+        self.follow_submission()
     }
     fn apply_projects(&mut self, result: Result<Value, String>) {
         if let Ok(rows) = result {

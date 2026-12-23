@@ -189,16 +189,24 @@ impl DraftOutbox {
     }
     /// Retry every unsaved draft once; a failure keeps that draft for the next retry.
     pub(super) fn retry(&mut self) {
+        let _ = self.flush();
+    }
+    /// Write every unsaved draft once. A failed write stays pending and is reported, so a caller
+    /// that must not lose words before exiting can keep its window open.
+    pub(super) fn flush(&mut self) -> Result<(), String> {
         let pending: Vec<_> = self
             .pending
             .iter()
             .map(|(directory, draft)| (directory.clone(), draft.clone()))
             .collect();
+        let mut failure = None;
         for (directory, draft) in pending {
-            if write_draft(&directory, &draft).is_ok() {
-                self.pending.remove(&directory);
+            match write_draft(&directory, &draft) {
+                Ok(()) => { self.pending.remove(&directory); }
+                Err(error) => { failure.get_or_insert(error); }
             }
         }
+        failure.map_or(Ok(()), Err)
     }
 }
 

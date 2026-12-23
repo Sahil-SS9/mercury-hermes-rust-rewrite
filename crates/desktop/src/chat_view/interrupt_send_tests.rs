@@ -61,7 +61,7 @@ fn an_interrupting_send_names_the_running_turn_and_never_queues() {
             let sent = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action
-                        && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        && let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message {
                         return result.clone();
                     }
                 }
@@ -550,7 +550,7 @@ fn a_refused_interrupt_keeps_the_reply_draft_and_files() {
             let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action
-                        && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message
+                        && let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message
                     {
                         let result = result.clone();
                         let _ = app.update(message);
@@ -796,7 +796,7 @@ fn stop_active_covers_running_and_a_pending_send() {
         app.chat.submitting_cancel = None;
         assert!(app.cancel_pending_submission(), "a pending send without a token still clears");
         assert!(!app.chat.submitting);
-        assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("The request was cancelled."));
+        assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("Stopped waiting for the reply. The request may still have been sent."));
         app.running = true;
         app.chat.ready = false;
         app.stopping = false;
@@ -853,7 +853,7 @@ fn a_cancellation_result_clears_only_its_own_submission_token() {
         assert!(app.chat.submitting_cancel.is_none(), "the matching cancellation clears its token");
         app.chat.submitting_cancel = Some(CancellationToken::new());
         app.chat.submitting = true;
-        let _ = app.gateway_update(remote::Update::Submitted("settled".into(), Err("refused".into())));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, "settled".into(), Err("refused".into())));
         assert!(app.chat.submitting_cancel.is_none(), "a settled submission drops its token");
         assert!(!app.chat.submitting);
     });
@@ -905,7 +905,7 @@ fn a_stalled_send_stays_editable_and_cancels_without_the_gateway_timeout() {
                 "cancellation settles the task without a gateway reply: {cancelled:?}");
             let _ = app.update(cancelled);
             assert!(app.chat.submitting_cancel.is_none());
-            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("The request was cancelled."));
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("Stopped waiting for the reply. The request may still have been sent."));
             assert!(app.draft_outbox.pending(&chat.directory).is_some(), "the unsaved draft survives cancellation");
             assert!(stop.elapsed() < std::time::Duration::from_secs(5), "the test never waited for the timeout");
             assert!(gateway.requests.try_recv().is_err(), "cancelling sent no second request");
@@ -956,7 +956,7 @@ fn releasing_a_stalled_reply_after_a_chat_switch_leaves_the_current_editor_and_u
             gateway.release.add_permits(1);
             let late = receive(&mut outputs).await;
             match &late {
-                Message::Gateway(epoch, remote::Update::Submitted(id, Ok(_))) => {
+                Message::Gateway(epoch, remote::Update::Submitted(_, id, Ok(_))) => {
                     assert_eq!(*epoch, old_epoch, "the released reply belongs to the earlier chat");
                     assert_eq!(id, &pending_id);
                 }
@@ -1062,5 +1062,221 @@ fn a_navigation_save_failure_reports_and_keeps_the_draft() {
         assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Could not save your draft")));
         assert_eq!(app.draft_outbox.pending(&summary.directory), Some("kept words"));
         assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default(), "");
+    });
+}
+
+#[test]
+fn closing_flushes_every_pending_draft_and_stays_open_until_they_are_saved() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let library = app.library.as_ref().unwrap().clone();
+        let first = library.create_session(None, Some("First")).unwrap();
+        let second = library.create_session(None, Some("Second")).unwrap();
+        app.sessions = vec![first.clone(), second.clone()];
+        app.open_gateway_chat(first.clone());
+        app.chat.ready = true;
+        app.composer = text_editor::Content::with_text("unsent alpha");
+        std::fs::create_dir(first.directory.join("draft.tmp")).unwrap();
+        app.remember_draft();
+        assert_eq!(app.draft_outbox.pending(&first.directory), Some("unsent alpha"));
+        app.open_gateway_chat(second.clone());
+        app.chat.ready = true;
+        assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some(second.id.as_str()));
+        assert!(app.composer.text().is_empty(), "the second chat opens empty");
+
+        HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::recovery::begin(&library.root());
+        app.banner = None;
+        let _blocked = app.update(Message::Close);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Could not save your draft")));
+        assert!(library.root().join("desktop-running.json").exists(),
+            "a pending draft the disk still refuses keeps the window open");
+        assert_eq!(app.draft_outbox.pending(&first.directory), Some("unsent alpha"));
+        assert!(!first.directory.join("draft.txt").exists());
+
+        std::fs::remove_dir(first.directory.join("draft.tmp")).unwrap();
+        app.banner = None;
+        let _closing = app.update(Message::Close);
+        assert!(app.banner.is_none(), "once every pending draft is saved the window closes");
+        assert!(!library.root().join("desktop-running.json").exists(),
+            "a successful close finishes the launch record");
+        assert_eq!(std::fs::read_to_string(first.directory.join("draft.txt")).unwrap(), "unsent alpha");
+        assert!(app.draft_outbox.is_empty());
+        HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+#[test]
+fn a_late_completion_cannot_clear_or_replace_a_newer_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let mut gateway = stalled_gateway().await;
+            let mut app = stalled_app(&gateway).await;
+            let chat = remote_chat(&app, "chat-a");
+            open_remote_ready(&mut app, &chat);
+            app.composer = text_editor::Content::with_text("alpha");
+            app.save_draft().unwrap();
+
+            let task_a = app.update(Message::Send);
+            let a_generation = app.chat.submission_generation;
+            let a_id = app.chat.pending.as_ref().expect("the send is journaled").id.clone();
+            let (driver_a, mut outputs_a) = spawn_task(task_a);
+            let sent_a = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the gateway received the prompt");
+            assert_eq!(sent_a["params"]["submission_id"], json!(a_id));
+
+            // A's acknowledgement is ready but not processed yet.
+            gateway.release.add_permits(1);
+            let late_success = receive(&mut outputs_a).await;
+            assert!(matches!(&late_success,
+                Message::Gateway(_, remote::Update::Submitted(generation, id, Ok(_)))
+                    if *generation == a_generation && id == &a_id),
+                "{late_success:?}");
+
+            // Stop A and retry the same draft: B shares A's submission id, with a new generation.
+            let _ = app.update(Message::Stop);
+            let task_b = app.update(Message::Send);
+            let b_generation = app.chat.submission_generation;
+            assert!(b_generation > a_generation);
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(a_id.as_str()),
+                "the retry shares the original submission id");
+            assert!(app.chat.submitting);
+            let (driver_b, mut outputs_b) = spawn_task(task_b);
+            let sent_b = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the retry reached the gateway");
+            assert_eq!(sent_b["params"]["submission_id"], json!(a_id));
+
+            // A's queued success and a late failure for the shared id must not touch B.
+            let _ = app.update(late_success);
+            assert!(app.chat.submitting, "A's late success cannot clear B's submitting state");
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(a_id.as_str()),
+                "A's late success cannot take B's pending record");
+            app.banner = None;
+            let epoch = app.run_id;
+            let _ = app.update(Message::Gateway(epoch,
+                remote::Update::Submitted(a_generation, a_id.clone(), Err("refused".into()))));
+            assert!(app.chat.submitting, "A's late failure cannot clear B's submitting state");
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(a_id.as_str()),
+                "A's late failure cannot take B's pending record");
+            assert!(app.banner.is_none(), "a stale failure is not reported on B");
+
+            // B's own result still settles it.
+            gateway.release.add_permits(1);
+            let settled = receive(&mut outputs_b).await;
+            let _ = app.update(settled);
+            assert!(!app.chat.submitting);
+            assert!(app.chat.pending.is_none());
+            driver_a.abort();
+            driver_b.abort();
+            gateway.server.abort();
+        });
+    });
+}
+
+#[test]
+fn stopping_a_stalled_send_reports_unconfirmed_and_retries_the_same_text_and_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let mut gateway = stalled_gateway().await;
+            let mut app = stalled_app(&gateway).await;
+            let chat = remote_chat(&app, "chat-a");
+            open_remote_ready(&mut app, &chat);
+            app.composer = text_editor::Content::with_text("alpha");
+            app.save_draft().unwrap();
+
+            let task = app.update(Message::Send);
+            let id = app.chat.pending.as_ref().unwrap().id.clone();
+            let generation = app.chat.submission_generation;
+            let (driver, mut outputs) = spawn_task(task);
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the gateway received the prompt");
+            assert_eq!(first["params"]["submission_id"], json!(id));
+
+            let _ = app.update(Message::Stop);
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()),
+                Some("Stopped waiting for the reply. The request may still have been sent."));
+            assert_eq!(app.composer.text(), "alpha", "the text is kept for retry");
+            let pending = app.chat.pending.as_ref().expect("the submission is kept for retry");
+            assert_eq!(pending.id, id);
+            assert_eq!(pending.params["text"], json!("alpha"));
+            assert!(!app.chat.submitting);
+            let cancelled = receive(&mut outputs).await;
+            assert!(matches!(cancelled, Message::Gateway(_, remote::Update::SubmissionCancelled(g)) if g == generation),
+                "{cancelled:?}");
+            let _ = app.update(cancelled);
+            assert!(app.chat.submitting_cancel.is_none());
+            gateway.release.add_permits(1);
+
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+            assert!(app.quick_entry.window.is_some(),
+                "a cancelled composer send is not offered as a Quick Entry retry");
+
+            let retry = app.update(Message::Send);
+            assert!(app.chat.submitting);
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
+                "the retry keeps the original submission id");
+            let (retry_driver, _retry_outputs) = spawn_task(retry);
+            let second = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the retry reached the gateway");
+            assert_eq!(second["params"]["submission_id"], json!(id));
+            assert_eq!(second["params"]["text"], json!("alpha"));
+            driver.abort();
+            retry_driver.abort();
+            gateway.server.abort();
+        });
+    });
+}
+
+#[test]
+fn stopping_a_stalled_capture_keeps_it_for_retry_with_its_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let mut gateway = stalled_gateway().await;
+            let mut app = stalled_app(&gateway).await;
+            let chat = remote_chat(&app, "chat-a");
+            open_remote_ready(&mut app, &chat);
+
+            app.quick_entry.window = Some(iced::window::Id::unique());
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Text("capture alpha".into())));
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Target(quick_entry::Target::Current)));
+            let task = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+            assert!(app.quick_entry.window.is_none(), "submitting closed Quick Entry");
+            let id = app.chat.pending.as_ref().expect("the capture is journaled").id.clone();
+            let generation = app.chat.submission_generation;
+            let (driver, mut outputs) = spawn_task(task);
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the gateway received the capture");
+            assert_eq!(first["params"]["text"], json!("capture alpha"));
+            assert_eq!(first["params"]["submission_id"], json!(id));
+
+            let _ = app.update(Message::Stop);
+            assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()),
+                Some("Stopped waiting for the reply. The request may still have been sent."));
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
+                "the capture keeps its submission id");
+            assert_eq!(app.chat.pending.as_ref().unwrap().origin, Origin::QuickEntry);
+            assert!(!app.chat.submitting);
+            let cancelled = receive(&mut outputs).await;
+            assert!(matches!(cancelled, Message::Gateway(_, remote::Update::SubmissionCancelled(g)) if g == generation),
+                "{cancelled:?}");
+            let _ = app.update(cancelled);
+            gateway.release.add_permits(1);
+
+            // Reopening Quick Entry offers the same capture, and Enter retries the same submission.
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+            let retry = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+            assert!(app.chat.submitting, "the preserved capture is sent again");
+            assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
+                "the retry keeps the original submission id");
+            let (retry_driver, _retry_outputs) = spawn_task(retry);
+            let second = tokio::time::timeout(std::time::Duration::from_secs(5), gateway.requests.recv())
+                .await.unwrap().expect("the retry reached the gateway");
+            assert_eq!(second["params"]["text"], json!("capture alpha"));
+            assert_eq!(second["params"]["submission_id"], json!(id));
+            driver.abort();
+            retry_driver.abort();
+            gateway.server.abort();
+        });
     });
 }

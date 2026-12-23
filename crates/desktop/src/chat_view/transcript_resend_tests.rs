@@ -77,7 +77,7 @@ fn image_submission_uses_only_the_selected_route_verdict() {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     while let Some(action) = stream.next().await {
                         if let iced_runtime::Action::Output(message) = action
-                            && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message
+                            && let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message
                         {
                             let result = result.clone();
                             let _ = app.update(message);
@@ -558,7 +558,7 @@ fn a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat() {
         app.run_id = app.run_id.wrapping_add(1);
         app.chat.pending = Some(PendingSubmission { id: id.clone(), params: json!({}), origin: Origin::Composer });
         app.composer = text_editor::Content::with_text("new draft");
-        let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(id.clone(), Ok(json!({})))));
+        let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(app.chat.submission_generation, id.clone(), Ok(json!({})))));
         assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
             "the old gateway's reply does not settle the new chat's submission");
         assert_eq!(app.composer.text(), "new draft");
@@ -650,7 +650,7 @@ fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action {
-                        if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        if let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message {
                             let response = result.as_ref().expect("fixture gateway accepts the resend");
                             admission = response["admission_id"].as_str().map(str::to_owned);
                         }
@@ -695,7 +695,7 @@ fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action {
-                        if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        if let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message {
                             failure = result.clone().err();
                         }
                         let _ = app.update(message);
