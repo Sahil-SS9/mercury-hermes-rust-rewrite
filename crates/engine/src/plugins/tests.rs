@@ -369,7 +369,7 @@ for line in sys.stdin:
     let reply = live[0].call("mcp_echo__echo", &serde_json::json!({"v": "hi"})).await.unwrap();
     // The server is told its profile and sees none of the test runner's other variables.
     assert_eq!(reply["content"][0]["text"], format!("hi|echo-kit|{}|False", root.path().display()));
-    live[0].close().await;
+    check_stdio_consent(root.path(), &record, &mut live[0]).await;
     record.enabled = false;
     save(root.path(), &[record]).unwrap();
     assert!(connect_all(root.path()).await.0.is_empty());
@@ -576,7 +576,7 @@ def register(ctx):
         chat
     };
     let run = async |chat: &mut crate::Session, prompt: &str| {
-        chat.turn(config.clone(), prompt.into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+        Box::pin(chat.turn(config.clone(), prompt.into(), events.clone(), crate::CancellationToken::new())).await.unwrap();
         chat.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
             crate::Entry::Tool { result, .. } => Some(result.clone()),
             _ => None,
@@ -656,6 +656,22 @@ def register(ctx):
     let (allowed, allowed_id) = tokio::join!(run(&mut second, "confirm"), confirm(true));
     assert_eq!(tool_payload(&allowed), 1);
     assert_ne!(denied_id, allowed_id);
+
+    // A new smart-mode chat can run the reviewed status tool unattended.
+    // The very same grant cannot silence an explicit confirmation from a hook.
+    let plugin = installed(root.path()).unwrap().remove(0);
+    approve_tools(root.path(), grant_for(&plugin, &["mcp_shout__status", "mcp_shout__protected"]));
+    crate::settings::ProfileSettings::update(
+        root.path(), json!({"approval_mode":"smart"}).as_object().unwrap()
+    ).unwrap();
+    let mut reviewed = open("reviewed");
+    let status = run(&mut reviewed, "status").await;
+    assert_eq!(tool_payload(&status)["writes"], 0);
+    while let Ok(event) = reader.try_recv() {
+        assert!(!matches!(event, crate::Event::Approval { .. }));
+    }
+    let (denied, _) = tokio::join!(run(&mut reviewed, "confirm"), confirm(false));
+    assert!(denied.contains("denied"));
     runtime.unload().await;
     server.abort();
 }
@@ -981,6 +997,9 @@ async fn a_live_http_connector_accepts_only_the_grant_it_connected_with() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(live.len(), 1);
     assert!(live[0].current(&root, &settings), "the unchanged grant keeps the live connector current");
+    let plugin = installed(&root).unwrap().remove(0);
+    approve_tools(&root, grant_for(&plugin, &["mcp_remote__still_live"]));
+    assert!(!live[0].approved_local_tool(&root, &settings, "mcp_remote__still_live"));
     live[0].call("mcp_remote__still_live", &serde_json::json!({})).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     write_grant("replacement");
@@ -990,4 +1009,209 @@ async fn a_live_http_connector_accepts_only_the_grant_it_connected_with() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the retired connector cannot invoke the remote tool");
     live[0].close().await;
     server.abort();
+}
+
+fn grant_for(plugin: &Installed, tools: &[&str]) -> ToolApproval {
+    ToolApproval {
+        name: plugin.name.clone(),
+        revision: plugin.revision,
+        provenance: plugin.provenance.clone().unwrap(),
+        tools: tools.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+fn approve_tools(root: &Path, approval: ToolApproval) {
+    let policy = PluginPolicy {
+        tool_approvals: vec![approval],
+        ..Default::default()
+    };
+    write_policy(root, &policy).unwrap();
+    assert_eq!(PluginPolicy::read(root).unwrap(), policy);
+}
+
+#[test]
+fn local_approval_is_specific_to_the_reviewed_profile_and_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let package = dir(root).join("demo");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.json"),
+        r#"{"name":"demo","version":"1.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("mcp.json"),
+        r#"{"mcpServers":{"demo":{"type":"stdio","command":"fixture"}}}"#,
+    )
+    .unwrap();
+    let record = stamp_fixture(
+        root,
+        Installed {
+            name: "demo".into(),
+            enabled: true,
+            revision: 4,
+            servers: vec!["demo".into()],
+            ..Default::default()
+        },
+    );
+    save(root, std::slice::from_ref(&record)).unwrap();
+    let admission = PluginAdmission::new(root, &record);
+    let name = "mcp_demo__list";
+    let grant = grant_for(&record, &[name, "mcp_demo__read"]);
+    assert!(!admission.approves_tool(root, name));
+    approve_tools(root, grant.clone());
+    assert!(admission.approves_tool(root, name));
+    assert!(admission.approves_tool(root, "mcp_demo__read"));
+    assert!(!admission.approves_tool(root, "mcp_demo__List"));
+    assert!(!admission.approves_tool(root, "mcp_demo__write"));
+    let other = tempfile::tempdir().unwrap();
+    let removed = other.path().join("deleted");
+    assert!(write_policy(&removed, &PluginPolicy::default()).is_err());
+    assert!(!removed.exists());
+    approve_tools(other.path(), grant.clone());
+    assert!(!admission.approves_tool(other.path(), name));
+
+    let mut changed = grant.clone();
+    changed.name = "another".into();
+    approve_tools(root, changed);
+    assert!(!admission.approves_tool(root, name));
+    let mut changed = grant.clone();
+    changed.revision += 1;
+    approve_tools(root, changed);
+    assert!(!admission.approves_tool(root, name));
+    let mut changed = grant.clone();
+    changed.provenance.checkout_sha256 = "b".repeat(64);
+    approve_tools(root, changed);
+    assert!(!admission.approves_tool(root, name));
+    let mut changed = grant.clone();
+    changed.provenance.source.commit = "c".repeat(40);
+    approve_tools(root, changed);
+    assert!(!admission.approves_tool(root, name));
+
+    let boundary = format!("mcp_demo__{}", "x".repeat(54));
+    approve_tools(root, grant_for(&record, &[&boundary]));
+    assert!(admission.approves_tool(root, &boundary));
+    let too_long = format!("{boundary}x");
+    for tools in [
+        vec![],
+        vec!["*"],
+        vec!["other_tool"],
+        vec!["mcp_demo__*"],
+        vec![name, "mcp_demo__invalid name"],
+        vec![too_long.as_str()],
+    ] {
+        let candidate = PluginPolicy {
+            tool_approvals: vec![grant_for(&record, &tools)],
+            ..Default::default()
+        };
+        assert!(write_policy(root, &candidate).is_err());
+        assert!(admission.approves_tool(root, &boundary));
+    }
+    fs::write(dir(root).join("policy.json"), "{invalid").unwrap();
+    assert!(!admission.approves_tool(root, &boundary));
+}
+
+async fn check_stdio_consent(root: &Path, plugin: &Installed, server: &mut Mcp) {
+    use crate::settings::ProfileSettings;
+    let name = "mcp_echo__echo";
+    let spec = server.specs().remove(0);
+    let settings = ProfileSettings::load(root).unwrap();
+    let call = crate::ToolCall {
+        id: "id".into(),
+        name: name.into(),
+        arguments: "{}".into(),
+    };
+    let review = |settings: &ProfileSettings, server: &Mcp, hook| {
+        crate::tool_review(&call, settings, root, Some(server), false, hook)
+    };
+    assert_eq!(review(&settings, server, None), (Some(call.clone()), false));
+    let grant = grant_for(plugin, &[name, "mcp_echo__missing"]);
+    approve_tools(root, grant.clone());
+    assert!(server.approved_local_tool(root, &settings, name));
+    assert!(!server.approved_local_tool(root, &settings, "mcp_echo__missing"));
+    assert_eq!(review(&settings, server, None), (None, true));
+    let forced = crate::ToolCall {
+        arguments: "confirm separately".into(),
+        ..call.clone()
+    };
+    assert_eq!(
+        review(&settings, server, Some(forced.clone())),
+        (Some(forced), false)
+    );
+    let mut manual = settings.clone();
+    manual.approval_mode = "manual".into();
+    assert_eq!(review(&manual, server, None), (Some(call.clone()), false));
+    let mut disabled = settings.clone();
+    disabled.mcp_tools = false;
+    assert!(!server.approved_local_tool(root, &disabled, name));
+    assert!(
+        server
+            .ready_to_dispatch(root, &settings, name, &spec, true)
+            .await
+    );
+    assert!(
+        !server
+            .ready_to_dispatch(root, &settings, name, &Value::Null, true)
+            .await
+    );
+    assert!(
+        !server
+            .ready_to_dispatch(root, &disabled, name, &spec, true)
+            .await
+    );
+    // Approval is removed after selection and before delivery.
+    write_policy(root, &PluginPolicy::default()).unwrap();
+    assert!(
+        !server
+            .ready_to_dispatch(root, &settings, name, &spec, true)
+            .await
+    );
+    assert!(
+        server
+            .ready_to_dispatch(root, &settings, name, &spec, false)
+            .await
+    );
+    approve_tools(root, grant.clone());
+    ProfileSettings::update(
+        root,
+        serde_json::json!({"approval_mode":"manual"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !server
+            .ready_to_dispatch(root, &settings, name, &spec, true)
+            .await
+    );
+    ProfileSettings::update(
+        root,
+        serde_json::json!({"approval_mode":"smart"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    write_policy(
+        root,
+        &PluginPolicy {
+            revocations: vec![Revocation::Plugin {
+                name: plugin.name.clone(),
+            }],
+            tool_approvals: vec![grant],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!server.approved_local_tool(root, &settings, name));
+    write_policy(root, &PluginPolicy::default()).unwrap();
+
+    // A manual decision must not dispatch against the cached tool list
+    // when its owner disappears before the final refresh.
+    server.close().await;
+    assert!(
+        !server
+            .ready_to_dispatch(root, &settings, name, &spec, false)
+            .await
+    );
 }

@@ -1780,9 +1780,10 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
         }
     } else { false };
-    let review = contract.plugin_request
-        .and_then(|request| request.approval(call, &args))
-        .or_else(|| settings.needs_approval(&call.name, mutates, external.is_some()).then(|| call.clone()));
+    let (review, used_policy) = tool_review(
+        call, settings, profile, external.as_deref(), mutates,
+        contract.plugin_request.and_then(|request| request.approval(call, &args)),
+    );
     if let Some(review) = review {
         let approved = request_approval(review, events, settings.approval_timeout).await?;
         if !approved { return Ok((false, denial_result())); }
@@ -1792,11 +1793,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     let Some(current) = enabled_tool_settings(profile, &call.name) else { return Ok((false, unavailable_tool())); };
     let mut value = match external {
         Some(mcp) => {
-            if !mcp.current(profile, &current) || !mcp.matches_spec(&call.name, contract.spec)
-                || mcp.refresh_tools().await.is_err()
-                || !settings::ProfileSettings::load(profile).is_ok_and(|settings| mcp.current(profile, &settings))
-                || !mcp.matches_spec(&call.name, contract.spec)
-            {
+            if !mcp.ready_to_dispatch(profile, &current, &call.name, contract.spec, used_policy).await {
                 return Ok((false, unavailable_tool()));
             }
             let _effect = hosted_effects::enter()?;
@@ -1906,6 +1903,25 @@ fn messages_have_images(messages: &[Value]) -> bool {
             parts.iter().any(|part| part["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
         })
     })
+}
+
+fn tool_review(
+    call: &ToolCall,
+    settings: &settings::ProfileSettings,
+    profile: &Path,
+    external: Option<&mcp::Mcp>,
+    mutates: bool,
+    requested: Option<ToolCall>,
+) -> (Option<ToolCall>, bool) {
+    // A plugin's explicit per-call confirmation always takes precedence.
+    if requested.is_some() {
+        return (requested, false);
+    }
+    if external.is_some_and(|server| server.approved_local_tool(profile, settings, &call.name)) {
+        return (None, true);
+    }
+    let review = settings.needs_approval(&call.name, mutates, external.is_some());
+    (review.then(|| call.clone()), false)
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {

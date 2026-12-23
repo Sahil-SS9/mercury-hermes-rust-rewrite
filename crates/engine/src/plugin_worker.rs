@@ -189,6 +189,10 @@ impl Worker {
         self.admission.as_ref().map_or(Ok(()), WorkerAdmission::check)
     }
 
+    pub(crate) fn tool_admission(&self) -> Option<&PluginAdmission> {
+        self.admission.as_ref().map(|admission| &admission.plugin)
+    }
+
     pub(crate) async fn unload(&self) -> Result<Value> {
         self.send_request("hermes/unload", json!({}), true).await
     }

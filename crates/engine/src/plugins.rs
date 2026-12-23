@@ -30,7 +30,7 @@ mod profile_tests;
 mod provenance_tests;
 pub use provenance::{
     DependencyApproval, PluginPolicy, PluginProvenance, PluginSource, ProvenanceState,
-    ProvenanceStatus, Revocation, provenance_status, write_policy,
+    ProvenanceStatus, Revocation, ToolApproval, provenance_status, write_policy,
 };
 pub(crate) use provenance::PluginAdmission;
 use provenance::require_admitted;
