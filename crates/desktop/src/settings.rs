@@ -467,12 +467,38 @@ fn api_key_editor_style(dark: bool) -> container::Style {
     }
 }
 
+fn api_key_editor_header<'a>(
+    app: &'a Mercury,
+    endpoint: &'a mercury_engine::credentials::EndpointProfile,
+) -> Element<'a, Message> {
+    if super::models::builtin_api_key_provider(endpoint.kind, &endpoint.base_url).is_some() {
+        let p = ui::palette(app.dark);
+        let editable = endpoint_inputs_editable(app.running);
+        row![
+            text(super::models::endpoint_display_name(endpoint)).size(14).font(semibold()),
+            Space::new().width(Fill),
+            text(tr("In use")).size(11).color(p.muted),
+            button(text(tr("Remove")).size(11))
+                .on_press_maybe(editable.then_some(Message::Models(
+                    super::models::Action::RemoveEndpoint(endpoint.id.clone()),
+                )))
+                .padding([2, 6])
+                .style(button::text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        super::models::endpoint_row(app, endpoint)
+    }
+}
+
 fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
     use super::models::Action;
     let p = ui::palette(app.dark);
     let mut section = column![].spacing(10);
     if let Some(endpoint) = super::models::selected_endpoint_profile(app) {
-        section = section.push(super::models::endpoint_row(app, endpoint));
+        section = section.push(api_key_editor_header(app, endpoint));
     } else {
         section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
     }
@@ -1215,6 +1241,53 @@ mod endpoint_text_tests {
                 ));
                 cache = ui.into_cache();
             }
+        });
+    }
+
+    #[test]
+    fn saved_google_ai_studio_renders_polished_provider_header_without_raw_url() {
+        use super::super::models::Action;
+        use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+        use mercury_engine::{GOOGLE_AI_STUDIO, ProviderKind, credentials::EndpointProfile};
+        isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.portal_connected = false;
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = GOOGLE_AI_STUDIO.into();
+            app.config.api_key = "sk-gemini".into();
+            app.config.model = "models/gemini-2.5-pro".into();
+            app.models.endpoint_name = "Google AI Studio".into();
+            app.models.selected_endpoint = Some("gemini-1".into());
+            app.models.endpoints = vec![EndpointProfile {
+                id: "gemini-1".into(),
+                name: "Custom endpoint".into(),
+                base_url: GOOGLE_AI_STUDIO.into(),
+                model: "models/gemini-2.5-pro".into(),
+                has_key: true,
+                kind: ProviderKind::Auto,
+                protocol: None,
+                native: None,
+            }];
+
+            let labels = element_texts(api_key_editor(&app));
+            assert!(labels.iter().any(|s| s == "Google AI Studio"), "{labels:?}");
+            assert!(!labels.iter().any(|s| s == "Custom endpoint"), "stale custom label should not appear: {labels:?}");
+            assert!(!labels.iter().any(|s| s == GOOGLE_AI_STUDIO), "built-in provider header hides raw base URL: {labels:?}");
+            assert!(labels.iter().any(|s| s == "In use"), "{labels:?}");
+            assert!(labels.iter().any(|s| s == "Remove"), "{labels:?}");
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Remove").as_slice(),
+                [Message::Models(Action::RemoveEndpoint(id))] if id == "gemini-1"
+            ));
+
+            app.running = true;
+            assert!(click_label(api_key_editor(&app), "Remove").is_empty());
+            app.running = false;
+
+            app.models.endpoints[0].name = "Work Gemini".into();
+            let renamed = element_texts(api_key_editor(&app));
+            assert!(renamed.iter().any(|s| s == "Work Gemini"), "{renamed:?}");
+            assert!(!renamed.iter().any(|s| s == GOOGLE_AI_STUDIO), "{renamed:?}");
         });
     }
 }

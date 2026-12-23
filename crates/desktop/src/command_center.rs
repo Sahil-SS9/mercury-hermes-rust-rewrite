@@ -451,18 +451,11 @@ fn source_label(source: &SessionSource) -> &'static str {
 fn provider_label(app: &Mercury) -> &'static str {
     if app.config.kind == mercury_engine::ProviderKind::CliProxyApi {
         "CLIProxyAPI"
-    } else if app.config.kind.is_commandcode() {
-        "Command Code"
     } else if app.is_portal() {
         "Nous"
-    } else if app.config.base_url.contains("api.anthropic.com") {
-        "Anthropic"
-    } else if app.config.base_url.contains("openrouter.ai") {
-        "OpenRouter"
-    } else if app.config.base_url.contains("api.openai.com") {
-        "OpenAI"
     } else {
-        tr("Custom endpoint")
+        super::models::builtin_api_key_provider(app.config.kind, &app.config.base_url)
+            .unwrap_or_else(|| tr("Custom endpoint"))
     }
 }
 fn glyph(value: char, size: u16, color: Color) -> iced::widget::Text<'static> {
@@ -587,6 +580,8 @@ mod tests {
 
             app.config.kind = ProviderKind::CliProxyApi;
             assert_eq!(provider_label(&app), "CLIProxyAPI");
+            app.config.kind = ProviderKind::OpenCodeGo;
+            assert_eq!(provider_label(&app), "OpenCode Go");
             app.config.kind = ProviderKind::CommandCode;
             assert_eq!(provider_label(&app), "Command Code");
 
@@ -595,6 +590,7 @@ mod tests {
                 ("https://api.anthropic.com/v1", "Anthropic"),
                 ("https://openrouter.ai/api/v1", "OpenRouter"),
                 ("https://api.openai.com/v1", "OpenAI"),
+                ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();
