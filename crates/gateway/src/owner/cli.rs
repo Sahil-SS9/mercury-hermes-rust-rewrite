@@ -98,8 +98,8 @@ fn help(language: Language) -> String {
         "\n",
         language.select(
             "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM drains active work before shutdown.",
-            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 将立即关闭网关。",
-            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 會立即關閉閘道。",
+            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 后，网关会先尝试完成在途任务，再关闭。",
+            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 後，閘道會先嘗試完成進行中的工作，再關閉。",
         ),
         "\n\n",
         language.select("Use ", "终端聊天：", "終端機聊天："),
@@ -922,6 +922,17 @@ mod tests {
             assert!(help(language).contains("rpc.discover"));
             assert!(chat::help(language).contains("replay_epoch"));
             assert!(admin::help(language).contains("session_id"));
+        }
+    }
+
+    #[test]
+    fn help_says_a_stop_signal_drains_work_in_every_language() {
+        for (language, sentence) in [
+            (Language::English, "Ctrl-C or SIGTERM drains active work before shutdown."),
+            (Language::Simplified, "按 Ctrl-C 或发送 SIGTERM 后，网关会先尝试完成在途任务，再关闭。"),
+            (Language::Traditional, "按 Ctrl-C 或傳送 SIGTERM 後，閘道會先嘗試完成進行中的工作，再關閉。"),
+        ] {
+            assert!(help(language).contains(sentence), "{language:?}: {sentence}");
         }
     }
 

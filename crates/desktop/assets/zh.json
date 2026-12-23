@@ -853,6 +853,7 @@
   ["Gateway scopes", "网关范围", "閘道範圍"],
   ["Gateway sign-in needs an HTTPS address.", "网关登录需要 HTTPS 地址。", "閘道登入需要 HTTPS 位址。"],
   ["Gateways", "网关", "閘道"],
+  ["Gemini models with one API key", "只需一个 API 密钥，即可使用 Gemini 模型", "只需一個 API 金鑰，即可使用 Gemini 模型"],
   ["General", "常规", "一般"],
   ["General decision", "通用决策", "一般決策"],
   ["General · selected", "常规 · 已选中", "一般 · 已選取"],

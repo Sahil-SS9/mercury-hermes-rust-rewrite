@@ -88,8 +88,10 @@ printf '%s' 'Summarize the project' | mercury-gateway gateway chat --data-dir "$
 | `:help`, `:complete /he`, `/help` | Show available controls, complete a prefix, or run the owner's slash command. The owner supplies the current inventory. |
 | `:sessions`, `:attach ID`, `:new`, `:branch TITLE` | List chats in this profile, resume one, create one, or continue in a copy of the attached chat. |
 | `:status`, `:reconnect`, `:quit` | Read the current transcript and pending work, open a fresh connection to the same chat, or detach. Reconnect never repeats a message or decision. |
-| `:once ID`, `:deny ID`, `:cancel ADMISSION` | Answer a displayed prompt using its execution generation, or cancel a specific admission. |
+| `:once ID`, `:deny ID`, `:cancel ADMISSION`, `:resolve ADMISSION` | Answer a displayed prompt using its execution generation, cancel a specific admission, or mark an `unknown` admission from the latest `:status` interrupted at its execution generation. |
 | `:rewind TURN_ID`, `:rewind 0`, `:confirm` | Preview keeping history through a displayed turn or clearing it. Confirming submits the preview's revision, generation and owner epoch. |
+
+Resolving one admission can settle every unknown member of the same execution, as described in [Waiting input runs as one turn](#waiting-input-runs-as-one-turn). Check possible external effects for all of them first.
 
 To start attached, use `--interactive --session ID`. Each plain line sends one message. When standard input or output is redirected, interactive mode writes JSON Lines. A recoverable command error produces a `chat.error` record. End input or send `:quit` to detach.
 
@@ -240,6 +242,16 @@ Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and
 Stock Hermes Desktop's **Session token** mode can connect to the configured published HTTPS host using the deployment token in `/api/ws?token=…`. This compatibility path requires the legacy WebSocket, the `file://` origin, and the query token as the sole explicit gateway credential. It grants the same remote profile access as a ticket minted with that deployment token.
 
 A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
+
+### Optional inbound Chat Completions
+
+The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). Build the executable with the `openai-server` feature, then pass `--openai-server` as the first listener argument for the selected profile. Both steps are required. Outbound model calls and native clients work independently.
+
+```sh
+cargo run --locked -p mercury-gateway --features openai-server --bin mercury-gateway -- --openai-server --host 127.0.0.1 --data-dir /path/to/profile
+```
+
+The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can start these unattended turns. The plugin translates the request and formats the response.
 
 ### HTTP runs
 
@@ -751,7 +763,7 @@ After editing profile instructions or changing tool availability, an attached pr
 
 Native `prompt.submit` admissions are stored with the transcript in `mercury.db`. A retry with the same submission ID and original payload returns the saved admission even after a queue edit or restart. Reusing that ID with a different payload returns `admission_conflict`. A started admission with an unproven outcome reopens as `unknown` and holds the queue until it is resolved. [Chat lifecycle](../../docs/architecture.md#reconnect-and-recover) · [Queued edit and restart fixture](tests/websocket.rs)
 
-Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting.
+Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting. From a terminal, attach with `gateway chat --interactive --session ID` and use `:resolve ADMISSION`.
 
 The engine sets the tool approval deadline from `approval_timeout`. The gateway closes a timed-out request with one `approval.settled` event carrying `status: expired`. A reconnect replays that decision. Late answers cannot run the tool. Approval requires an offered choice, so a deny-only request cannot grant access.
 

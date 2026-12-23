@@ -72,6 +72,7 @@ pub(super) enum Preset {
     OpenRouter,
     OpenAi,
     Anthropic,
+    GoogleAiStudio,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -89,6 +90,7 @@ impl Preset {
             Self::OpenRouter => "OpenRouter",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
+            Self::GoogleAiStudio => "Google AI Studio",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -105,7 +107,7 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -114,6 +116,7 @@ impl Preset {
             Self::OpenRouter => mercury_engine::OPENROUTER,
             Self::OpenAi => mercury_engine::OPENAI,
             Self::Anthropic => mercury_engine::ANTHROPIC,
+            Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -1971,6 +1974,8 @@ pub(super) fn provider_label(app: &Mercury) -> &str {
             "OpenAI"
         } else if app.config.base_url.contains("api.anthropic.com") {
             "Anthropic"
+        } else if app.config.base_url.contains("generativelanguage.googleapis.com") {
+            "Google AI Studio"
         } else {
             tr("Custom endpoint")
         })
@@ -2192,6 +2197,7 @@ mod tests {
         assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", mercury_engine::OPENROUTER));
         assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", mercury_engine::OPENAI));
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
+        assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2200,6 +2206,21 @@ mod tests {
         assert_eq!((Preset::LlamaCpp.name(), Preset::LlamaCpp.base()), ("llama.cpp", "http://localhost:8080/v1"));
         assert_eq!((Preset::Vllm.name(), Preset::Vllm.base()), ("vLLM", "http://localhost:8000/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
+    }
+
+    #[test]
+    fn google_ai_studio_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::GoogleAiStudio)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::GOOGLE_AI_STUDIO);
+            assert_eq!(app.models.endpoint_name, "Google AI Studio");
+            assert_eq!(provider_label(&app), "Google AI Studio");
+        });
     }
 
     #[test]
@@ -2558,6 +2579,7 @@ mod tests {
                 ("https://openrouter.ai/api/v1", "OpenRouter"),
                 ("https://api.openai.com/v1", "OpenAI"),
                 ("https://api.anthropic.com/v1", "Anthropic"),
+                ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();

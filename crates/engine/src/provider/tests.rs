@@ -444,6 +444,11 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "https://api.anthropic.com/v1/messages",
         ),
         (
+            GOOGLE_AI_STUDIO,
+            Protocol::OpenAi,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
             "https://api.anthropic.com",
             Protocol::Anthropic,
             "https://api.anthropic.com/v1/messages",
@@ -491,6 +496,11 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         Some("OPENAI_API_KEY")
     );
     assert_eq!(official_key_env(ANTHROPIC), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(official_key_env(GOOGLE_AI_STUDIO), Some("GEMINI_API_KEY"));
+    assert_eq!(
+        official_key_env("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+        Some("GEMINI_API_KEY")
+    );
     assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
     assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));
     for base in [
@@ -501,10 +511,40 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         "https://api.openai.com:444/v1",
         "https://user@api.openai.com/v1",
         "https://api.openai.com/v1?api_key=wrong",
+        "https://generativelanguage.googleapis.com/v1beta/models",
         crate::portal::INFERENCE,
     ] {
         assert_eq!(official_key_env(base), None);
     }
+}
+
+#[test]
+fn google_ai_studio_auto_config_requires_api_key() {
+    let mut cfg = Config {
+        kind: ProviderKind::Auto,
+        base_url: GOOGLE_AI_STUDIO.into(),
+        model: "gemini-2.5-flash".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let err = cfg
+        .validate()
+        .expect_err("empty Google AI Studio key should be rejected");
+    assert!(
+        err.to_string()
+            .contains("Enter your provider API key in Provider settings"),
+        "unexpected error: {err}"
+    );
+    cfg.api_key = "   ".into();
+    assert!(
+        cfg.validate().is_err(),
+        "whitespace-only Google AI Studio key should be rejected"
+    );
+    cfg.api_key = "synthetic-gemini-key".into();
+    assert!(
+        cfg.validate().is_ok(),
+        "non-empty Google AI Studio key should pass validation"
+    );
 }
 
 #[test]

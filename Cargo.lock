@@ -295,8 +295,8 @@ dependencies = [
 
 [[package]]
 name = "arcana"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "atomicwrites",
  "fs2",
@@ -308,8 +308,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-cli"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "archivist-codemap",
  "archivist-core",
@@ -324,8 +324,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-codemap"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "arcana",
  "archivist-core",
@@ -335,8 +335,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-core"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "atomicwrites",
  "fs2",
@@ -351,8 +351,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-links"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "archivist-core",
  "serde",
@@ -360,8 +360,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-policy"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "archivist-core",
  "globset",
@@ -375,8 +375,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-search"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "archivist-core",
  "serde",
@@ -384,8 +384,8 @@ dependencies = [
 
 [[package]]
 name = "archivist-watch"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "archivist-core",
  "archivist-links",
@@ -4941,8 +4941,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -4966,8 +4966,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon-cli"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "ctrlc",
  "humantime",
@@ -5782,6 +5782,7 @@ dependencies = [
  "mercury-gateway-core",
  "mercury-kanban-plugin",
  "mercury-library",
+ "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
  "mercury-reliquary-plugin",
@@ -5918,6 +5919,23 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mercury-openai-plugin"
+version = "0.4.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -7518,20 +7536,21 @@ dependencies = [
 
 [[package]]
 name = "pitlord-arcana"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "arcana",
  "pitlord-core",
  "rustc-hash 1.1.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
 name = "pitlord-calibrate"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-core",
  "serde",
@@ -7541,8 +7560,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-cli"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-arcana",
  "pitlord-calibrate",
@@ -7555,19 +7574,32 @@ dependencies = [
 
 [[package]]
 name = "pitlord-core"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "atomicwrites",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tree-sitter",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-gdscript",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
 ]
 
 [[package]]
 name = "pitlord-docguard"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-core",
  "serde",
@@ -7576,8 +7608,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-policy"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-arcana",
  "pitlord-core",
@@ -7589,8 +7621,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-report"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-core",
  "pitlord-docguard",
@@ -7601,8 +7633,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-scan"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "pitlord-core",
  "rustc-hash 1.1.0",
@@ -11127,6 +11159,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-c-sharp"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67f06accca7b45351758663b8215089e643d53bd9a660ce0349314263737fcb0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-cpp"
 version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11137,10 +11179,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-gdscript"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7a37fe8c0a10c0c39ecd5b2f7db53933f691488f5572409a4d3c0dfeb3f6108"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-go"
+version = "0.23.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b13d476345220dbe600147dd444165c5791bf85ef53e28acbedd46112ee18431"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-java"
+version = "0.23.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aa6cbcdc8c679b214e616fd3300da67da0e492e066df01bcf5a5921a71e90d6"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-javascript"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf40bf599e0416c16c125c3cec10ee5ddc7d1bb8b0c60fa5c4de249ad34dc1b1"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-kotlin-ng"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
+
+[[package]]
+name = "tree-sitter-python"
+version = "0.23.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d065aaa27f3aaceaf60c1f0e0ac09e1cb9eb8ed28e7bcdaa52129cffc7f4b04"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
 
 [[package]]
 name = "tree-sitter-ruby"
@@ -11157,6 +11259,16 @@ name = "tree-sitter-rust"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4d64d449ca63e683c562c7743946a646671ca23947b9c925c0cfbe65051a4af"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-typescript"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -11649,8 +11761,8 @@ dependencies = [
 
 [[package]]
 name = "warlock-operations"
-version = "0.5.3"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+version = "0.5.5"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=5a16d20e0b4d1753599a1c37e49425bb0e653959#5a16d20e0b4d1753599a1c37e49425bb0e653959"
 dependencies = [
  "arcana",
  "archivist-cli",
