@@ -259,18 +259,25 @@ fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
         for message in messages {
             let _ = app.update(message);
         }
-        assert!(app.accounts.error.is_none(), "{:?}", app.accounts.error);
+        // Keep account errors and the contents of both credential files out of failure logs.
+        assert!(
+            app.accounts.error.is_none(),
+            "removing the expired local sign-in failed"
+        );
         assert!(status(&app, provider).logged_in);
         assert_eq!(status(&app, provider).source, "upstream CLI");
         let labels = element_texts(super::super::view(&app));
         assert!(labels.iter().any(|text| text.contains("upstream CLI")));
         assert!(!labels.iter().any(|text| text == tr("Remove")));
-        assert_eq!(fs::read_to_string(external).unwrap(), borrowed);
+        assert!(
+            fs::read_to_string(external).unwrap() == borrowed,
+            "removing a local sign-in changed the upstream CLI credentials"
+        );
         let contents = fs::read_to_string(&saved).unwrap();
         let plain = mercury_engine::secret::unseal(contents.trim()).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&plain).unwrap(),
-            json!({"minimax-oauth": neighbour})
+        assert!(
+            serde_json::from_str::<Value>(&plain).unwrap() == json!({"minimax-oauth": neighbour}),
+            "the local store should contain only the unchanged neighbouring account"
         );
     });
 }
