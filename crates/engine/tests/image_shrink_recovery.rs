@@ -321,6 +321,163 @@ async fn an_ordinary_token_limit_still_compacts_and_lowers_the_learned_window() 
     server.abort();
 }
 
+async fn committed_byte_cap(State(seen): State<Seen>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).expect("json request");
+    seen.lock().unwrap().push((body.len(), request));
+    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"files__read","arguments":"{}"}}]},"finish_reason":null}]});
+    let error = json!({"error":{"status":413,"message":"Request too large: 10 MB"}});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {call}\n\nevent: error\ndata: {error}\n\n"),
+    ).into_response()
+}
+
+#[tokio::test]
+async fn a_tool_call_delta_before_a_413_is_committed_and_is_not_replayed() {
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"context-fixture","context_length":32768}]})) }))
+        .route("/v1/chat/completions", post(committed_byte_cap))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let config = config(format!("http://{address}/v1"), "context-fixture");
+    let profile = tempdir().unwrap();
+    let dir = profile.path().join("chat");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut session = Session::open_channel(&dir, profile.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    session.turn(config, "read the notes".into(), tx, CancellationToken::new()).await.unwrap();
+    let failed = session.history().turns.last().unwrap();
+    assert!(matches!(failed.status, Status::Failed(_)), "expected a failed turn, got {:?}", failed.status);
+    assert_eq!(failed.prompt, "read the notes");
+    let requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(requests.len(), 1, "a committed byte-cap failure is not replayed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_localized_413_with_fullwidth_digits_shrinks_without_panicking() {
+    let seen = Seen::default();
+    let fixture = Fixture {
+        cap: 2 * 1024 * 1024,
+        message: "请求过大：１０ MB".into(),
+        seen: seen.clone(),
+        context_length: Some(32_768),
+    };
+    let (base_url, server) = serve(fixture, true).await;
+    let config = config(base_url, "context-fixture");
+    let profile = tempdir().unwrap();
+    let dir = profile.path().join("chat");
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = Attachment::capture_bytes(&dir, "first.png".into(), &noisy_png(800, 600, 81)).unwrap();
+    let second = Attachment::capture_bytes(&dir, "second.png".into(), &noisy_png(800, 600, 83)).unwrap();
+    let mut session = Session::open_channel(&dir, profile.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    session.turn_with_attachments(
+        config, "看看这两张图片".into(), vec![first, second], tx, CancellationToken::new(),
+    ).await.unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    let requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(requests.len(), 2, "one rejected request, one shrunken retry");
+    assert!(requests[0].0 > 2 * 1024 * 1024, "the original request was over the cap: {}", requests[0].0);
+    assert!(requests[1].0 < 2 * 1024 * 1024, "the shrunken request fits the cap: {}", requests[1].0);
+    let images = assistant_images(&requests[1].1);
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|url| url.starts_with("data:image/jpeg;base64,")));
+    server.abort();
+}
+
+type RouteSeen = Arc<Mutex<Vec<(String, Value)>>>;
+
+#[derive(Clone)]
+struct FallbackRouteFixture {
+    seen: RouteSeen,
+}
+
+fn has_summary(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|messages| messages.iter().any(|message| {
+        message["content"].as_str().is_some_and(|text| text.contains("Summary of the earlier part of this conversation"))
+    }))
+}
+
+fn too_large() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({
+        "error": {"status": 413, "message": "Request in excess of 2MB. That's too big."}
+    }))).into_response()
+}
+
+async fn fallback_route(State(fixture): State<FallbackRouteFixture>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).expect("json request");
+    let model = request["model"].as_str().unwrap_or_default().to_owned();
+    fixture.seen.lock().unwrap().push((model.clone(), request.clone()));
+    if model == "gemini-body-cap" {
+        if has_summary(&request) {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Unavailable").into_response();
+        }
+        return too_large();
+    }
+    if assistant_images(&request).iter().any(|url| url.starts_with("data:image/png;base64,")) {
+        return too_large();
+    }
+    success("Water reflections look great")
+}
+
+#[tokio::test]
+async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_resets_shrink_attempts() {
+    let seen: RouteSeen = Arc::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(fallback_route))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(FallbackRouteFixture { seen: seen.clone() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
+        "fallback_providers": [{"provider": "chat", "model": "secondary"}],
+    }).as_object().unwrap()).unwrap();
+    let dir = profile.path().join("chat");
+    std::fs::create_dir_all(&dir).unwrap();
+    let big_prompt = "H".repeat(2_196_000);
+    let seeded = seeded_history(&big_prompt);
+    create_conversation(&dir, &seeded).unwrap();
+    let config = config(format!("http://{address}/v1"), "gemini-body-cap");
+    let first = Attachment::capture_bytes(&dir, "first.png".into(), &noisy_png(800, 600, 91)).unwrap();
+    let second = Attachment::capture_bytes(&dir, "second.png".into(), &noisy_png(800, 600, 93)).unwrap();
+    let mut session = Session::open_channel(&dir, profile.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    session.turn_with_attachments(
+        config, "inspect these screenshots".into(), vec![first, second], tx, CancellationToken::new(),
+    ).await.unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    let requests = std::mem::take(&mut *seen.lock().unwrap());
+    let primary: Vec<&Value> = requests.iter()
+        .filter(|(model, request)| model == "gemini-body-cap" && assistant_images(request).len() == 2)
+        .map(|(_, request)| request)
+        .collect();
+    let secondary: Vec<&Value> = requests.iter()
+        .filter(|(model, request)| model == "secondary" && assistant_images(request).len() == 2)
+        .map(|(_, request)| request)
+        .collect();
+    assert!(primary.len() >= 2, "primary tried shrinking images before compaction: {}", primary.len());
+    let originals = assistant_images(primary[0]);
+    assert_eq!(originals.len(), 2);
+    assert!(originals.iter().all(|url| url.starts_with("data:image/png;base64,")));
+    assert!(primary.iter().any(|request|
+        assistant_images(request).iter().all(|url| url.starts_with("data:image/jpeg;base64,"))),
+        "primary shrunk the images before its cap was exhausted");
+    assert_eq!(secondary.len(), 2, "the fallback route gets its own shrink retry, got {}", secondary.len());
+    assert!(has_summary(secondary[0]), "compaction done for primary is kept for the fallback");
+    assert_eq!(assistant_images(secondary[0]), originals, "the fallback's first request carries the original images");
+    assert!(has_summary(secondary[1]));
+    assert!(assistant_images(secondary[1]).iter().all(|url| url.starts_with("data:image/jpeg;base64,")),
+        "the fallback's own 413 retry shrinks its images");
+    assert_eq!(session.history().turns.len(), 2);
+    server.abort();
+}
+
 #[tokio::test]
 async fn a_later_turn_reuses_cached_shrinks_so_the_original_pngs_stay_out_of_the_request() {
     let seen = Seen::default();

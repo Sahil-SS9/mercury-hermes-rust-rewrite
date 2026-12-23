@@ -1060,12 +1060,15 @@ impl Session {
             }
             let mut retried = false;
             let mut shrink_attempts = 0u8;
+            let mut shrink_restore: Vec<(String, String)> = Vec::new();
             let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
-                self.image_shrinks.apply(&mut messages, &provider);
+                context::image_shrink::record_restore_plan(
+                    &mut shrink_restore, self.image_shrinks.apply_recorded(&mut messages, &provider),
+                );
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
                 let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
@@ -1235,7 +1238,11 @@ impl Session {
                 }
                 if !streamed && let Err(error) = &reply && provider::is_byte_cap(error) == Some(true) {
                     match context::image_shrink::body_cap_step(&mut self.image_shrinks, &mut messages, &provider, error, &mut shrink_attempts) {
-                        context::image_shrink::BodyCapStep::Retry => { hosted_effects::check()?; continue; }
+                        context::image_shrink::BodyCapStep::Retry(replacements) => {
+                            context::image_shrink::record_restore_plan(&mut shrink_restore, replacements);
+                            hosted_effects::check()?;
+                            continue;
+                        }
                         context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
                             return Err(anyhow::anyhow!(context::image_shrink::single_turn_too_large_message(error)));
                         }
@@ -1301,6 +1308,9 @@ impl Session {
                             }
                             provider = next;
                             continuation_route = route;
+                            context::image_shrink::restore_images(&mut messages, &shrink_restore);
+                            shrink_restore.clear();
+                            shrink_attempts = 0;
                             break;
                         }
                         active_route = active_provider_route(&provider);

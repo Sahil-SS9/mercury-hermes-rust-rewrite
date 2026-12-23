@@ -1201,9 +1201,10 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     })
 }
 
-/// Whether the refusal named a byte cap, so the route's learned token window is still right.
+/// Whether the refusal named a byte cap on an uncommitted request, so the request can be
+/// replayed and the route's learned token window is still right.
 pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
-    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::BodyTooLarge)
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::BodyTooLarge && !failure.committed)
 }
 
 /// The HTTP status of a provider refusal, when the response carried one.

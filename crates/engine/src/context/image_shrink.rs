@@ -75,7 +75,7 @@ pub(crate) fn request_too_large_message(error: &anyhow::Error) -> String {
 }
 
 static BYTE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(\d+(?:\.\d+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b").expect("byte size")
+    Regex::new(r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*(bytes?|kib|kb|mib|mb|gib|gb)\b").expect("byte size")
 });
 
 /// Parse a provider-declared request-body byte cap from an error message, or `None`.
@@ -85,8 +85,8 @@ static BYTE_SIZE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn parse_payload_limit_bytes(message: &str) -> Option<usize> {
     let mut smallest: Option<usize> = None;
     for captured in BYTE_SIZE.captures_iter(message).flatten() {
-        let value = captured.get(1).expect("byte size number").as_str().parse::<f64>().expect("byte size number");
-        let unit = captured.get(2).expect("byte size unit").as_str().to_ascii_lowercase();
+        let Some(value) = captured.get(1).and_then(|value| value.as_str().parse::<f64>().ok()) else { continue };
+        let Some(unit) = captured.get(2).map(|value| value.as_str().to_ascii_lowercase()) else { continue };
         let multiplier = if unit.starts_with('g') {
             1024 * 1024 * 1024
         } else if unit.starts_with('m') {
@@ -136,13 +136,19 @@ impl ImageShrinks {
     /// Replay remembered shrinks for this route onto the request copy, returning how many
     /// image parts changed.
     pub(crate) fn apply(&self, messages: &mut [Value], provider: &Provider) -> usize {
-        let Some(entries) = self.routes.get(&route_key(provider)) else { return 0 };
-        let mut replaced = 0;
+        self.apply_recorded(messages, provider).len()
+    }
+
+    /// Replay remembered shrinks for this route onto the request copy, returning the
+    /// `(original, shrunk)` pairs written so a route change can restore the originals.
+    pub(crate) fn apply_recorded(&self, messages: &mut [Value], provider: &Provider) -> Vec<(String, String)> {
+        let Some(entries) = self.routes.get(&route_key(provider)) else { return Vec::new() };
+        let mut replaced = Vec::new();
         for (slot, url) in image_slots(messages) {
             let digest = url_digest(&url);
             if let Some(entry) = entries.iter().find(|entry| entry.digest == digest) {
                 write_url(messages, slot, &entry.url);
-                replaced += 1;
+                replaced.push((url, entry.url.clone()));
             }
         }
         replaced
@@ -272,6 +278,28 @@ fn write_url(messages: &mut [Value], slot: Slot, url: &str) {
             let Some((mime, data)) = data_url_parts(url) else { return };
             part["mime"] = Value::String(mime.to_owned());
             part["data"] = Value::String(data.to_owned());
+        }
+    }
+}
+
+/// Record replacements applied to a request copy, folding a follow-up shrink of an
+/// already-shrunk image back onto its original URL.
+pub(crate) fn record_restore_plan(plan: &mut Vec<(String, String)>, replacements: Vec<(String, String)>) {
+    for (original, shrunk) in replacements {
+        if let Some(entry) = plan.iter_mut().find(|(_, current)| *current == original) {
+            entry.1 = shrunk;
+        } else {
+            plan.push((original, shrunk));
+        }
+    }
+}
+
+/// Put the original inline image payloads back when a turn switches to a new provider
+/// route. Any other change already made to `messages` (such as compaction) is kept.
+pub(crate) fn restore_images(messages: &mut [Value], plan: &[(String, String)]) {
+    for (slot, url) in image_slots(messages) {
+        if let Some((original, _)) = plan.iter().find(|(_, shrunk)| *shrunk == url) {
+            write_url(messages, slot, original);
         }
     }
 }
@@ -481,8 +509,8 @@ pub(crate) fn wire_bytes(messages: &mut [Value], shrinks: &ImageShrinks, provide
 }
 
 pub(crate) enum BodyCapStep {
-    /// Inline images were shrunk: resend the request.
-    Retry,
+    /// Inline images were shrunk: resend the request with the applied replacements.
+    Retry(Vec<(String, String)>),
     /// No image recovery is left; the caller may compact once and resend.
     Compact,
     /// The newest user message alone reaches the declared cap; fail without compacting.
@@ -516,7 +544,7 @@ pub(crate) fn body_cap_step(
             let active: Vec<String> = slots.into_iter().map(|(_, url)| url).collect();
             if let Some(replacements) = shrink_pass(messages, target) {
                 shrinks.record(provider, &replacements, &active);
-                return BodyCapStep::Retry;
+                return BodyCapStep::Retry(replacements);
             }
         }
     }
@@ -583,6 +611,9 @@ mod tests {
             ("Body exceeds 4096 KB cap", Some(4096 * 1024)),
             ("Body cap 0.25 GB", Some(256 * 1024 * 1024)),
             ("lowercase 10 mb", Some(10 * 1024 * 1024)),
+            ("Request too large: １０ MB", None),
+            ("请求过大：１０ MB", None),
+            ("请求过大：10 MB", Some(10 * 1024 * 1024)),
             ("exactly 64 KB cap", Some(64 * 1024)),
             ("exactly 512 MB cap", Some(512 * 1024 * 1024)),
             ("63 KB cap", None),
@@ -938,6 +969,9 @@ mod tests {
         assert_eq!(elsewhere[0]["content"][0]["image_url"]["url"], orig[0]);
         assert_eq!(cache.apply(&mut elsewhere, &other_model), 0);
         assert_eq!(cache.apply(&mut elsewhere, &route), 2);
+        let mut tracked = image_messages(&orig);
+        assert_eq!(cache.apply_recorded(&mut tracked, &noisy), replacement_pairs(&orig, &shrunk));
+        assert_eq!(tracked[0]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,ONE");
         let mut tool = vec![json!({"role":"tool","tool_call_id":"c1","content":"See media",
             "tool_media":{"parts":[{"type":"media","mime":"image/png","name":"a.png","data":"ORIG_TOOL"}]}})];
         let tool_url = format!("data:image/png;base64,ORIG_TOOL");
@@ -948,6 +982,43 @@ mod tests {
         assert_eq!(tool[0]["tool_media"]["parts"][0]["data"], "TOOL");
         let empty = ImageShrinks::default();
         assert_eq!(empty.apply(&mut image_messages(&orig), &route), 0);
+    }
+
+    #[test]
+    fn restore_images_reverses_chained_shrinks_and_keeps_other_parts() {
+        let orig1 = "data:image/png;base64,ORIG_ONE".to_owned();
+        let mid1 = "data:image/jpeg;base64,MID_ONE".to_owned();
+        let final1 = "data:image/jpeg;base64,FINAL_ONE".to_owned();
+        let orig2 = "data:image/png;base64,ORIG_TWO".to_owned();
+        let final2 = "data:image/jpeg;base64,FINAL_TWO".to_owned();
+        let small = "data:image/png;base64,SMALL".to_owned();
+        let tool_orig = "data:image/png;base64,TOOL_ORIG".to_owned();
+        let tool_final = "data:image/jpeg;base64,TOOL_FINAL".to_owned();
+        let (mime, data) = data_url_parts(&tool_final).unwrap();
+        let mut messages = vec![
+            json!({"role":"user","content":[
+                {"type":"text","text":"keep"},
+                {"type":"image_url","image_url":{"url":final1}},
+                {"type":"image_url","image_url":{"url":final2}},
+                {"type":"image_url","image_url":{"url":small}},
+            ]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"See media",
+                "tool_media":{"parts":[{"type":"media","mime":mime,"name":"shot.png","data":data}]}}),
+        ];
+        let mut plan = Vec::new();
+        record_restore_plan(&mut plan, vec![(orig1.clone(), mid1.clone()), (orig2.clone(), final2)]);
+        record_restore_plan(&mut plan, vec![(mid1, final1), (tool_orig, tool_final)]);
+        assert_eq!(plan.len(), 3, "the chained shrink folded onto the original entry");
+        restore_images(&mut messages, &plan);
+        assert_eq!(messages[0]["content"][0], json!({"type":"text","text":"keep"}));
+        assert_eq!(messages[0]["content"][1]["image_url"]["url"], orig1);
+        assert_eq!(messages[0]["content"][2]["image_url"]["url"], orig2);
+        assert_eq!(messages[0]["content"][3]["image_url"]["url"], small, "an unchanged image stays as it is");
+        assert_eq!(messages[1]["tool_media"]["parts"][0],
+            json!({"type":"media","mime":"image/png","name":"shot.png","data":"TOOL_ORIG"}));
+        let before = messages.clone();
+        restore_images(&mut messages, &[]);
+        assert_eq!(messages, before, "no recorded shrink leaves the request untouched");
     }
 
     #[test]
@@ -1197,7 +1268,7 @@ mod tests {
         ]})];
         let error = cap_error("Error code: 413 - {'status': 413, 'message': \"Request in excess of 400 KB.\"}");
         let mut attempts = 0u8;
-        assert!(matches!(body_cap_step(&mut cache, &mut messages, &route, &error, &mut attempts), BodyCapStep::Retry));
+        assert!(matches!(body_cap_step(&mut cache, &mut messages, &route, &error, &mut attempts), BodyCapStep::Retry(_)));
         assert_eq!(attempts, 1);
         assert!(cache.routes.values().next().unwrap().len() == 2, "both images were recorded");
         let urls: Vec<&str> = messages[0]["content"].as_array().unwrap().iter()
