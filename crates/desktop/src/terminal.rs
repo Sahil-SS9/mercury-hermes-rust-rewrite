@@ -24,6 +24,14 @@ const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLS: u16 = 80;
 const EDITOR_ID: &str = "mercury-terminal-surface";
 
+// An attachment gets a fresh input channel on every reconnect. A pending
+// clipboard request must neither keep a shell alive nor target another one.
+#[derive(Clone)]
+pub struct Paste {
+    destination: async_channel::WeakSender<Command>,
+    text: Option<String>,
+}
+
 #[derive(Clone)]
 pub enum Action {
     New,
@@ -34,7 +42,7 @@ pub enum Action {
     Close(u64),
     Input(Vec<u8>),
     Paste,
-    Pasted(Option<String>),
+    Pasted(Paste),
     Display(text_editor::Action),
     Attached(u64, u64, String, String),
     Output(u64, u64, Arc<[u8]>),
@@ -493,6 +501,43 @@ impl TerminalPane {
         Task::none()
     }
 
+    fn request_paste(&mut self) -> Task<Action> {
+        let Some(tab) = self.current_mut().filter(|tab| !tab.closing) else {
+            return Task::none();
+        };
+        let Some(destination) = tab.commands.as_ref().map(async_channel::Sender::downgrade) else {
+            return Task::none();
+        };
+        iced::clipboard::read().map(move |text| {
+            Action::Pasted(Paste {
+                destination: destination.clone(),
+                text,
+            })
+        })
+    }
+
+    fn finish_paste(&mut self, Paste { destination, text }: Paste) -> Task<Action> {
+        let (Some(data), Some(original), Some(tab)) =
+            (text, destination.upgrade(), self.current_mut())
+        else {
+            return Task::none();
+        };
+        if tab.closing
+            || !tab
+                .commands
+                .as_ref()
+                .is_some_and(|active| active.same_channel(&original))
+        {
+            return Task::none();
+        }
+        let bytes = if tab.parser.screen().bracketed_paste() {
+            format!("\x1b[200~{data}\x1b[201~").into_bytes()
+        } else {
+            data.into_bytes()
+        };
+        self.update(Action::Input(bytes))
+    }
+
     pub fn update(&mut self, action: Action) -> Task<Action> {
         match action {
             Action::New => return self.new_shell(None),
@@ -581,20 +626,8 @@ impl TerminalPane {
                     }
                 }
             }
-            Action::Paste => return iced::clipboard::read().map(Action::Pasted),
-            Action::Pasted(Some(data)) => {
-                let bytes = if self
-                    .current
-                    .and_then(|id| self.tabs.get(&id))
-                    .is_some_and(|t| t.parser.screen().bracketed_paste())
-                {
-                    format!("\x1b[200~{data}\x1b[201~").into_bytes()
-                } else {
-                    data.into_bytes()
-                };
-                return self.update(Action::Input(bytes));
-            }
-            Action::Pasted(None) => {}
+            Action::Paste => return self.request_paste(),
+            Action::Pasted(paste) => return self.finish_paste(paste),
             Action::Resize(size) => {
                 let cols = ((size.width - 12.0) / 7.8).floor().clamp(12.0, 300.0) as u16;
                 let rows = ((size.height - 10.0) / 17.0).floor().clamp(3.0, 150.0) as u16;
