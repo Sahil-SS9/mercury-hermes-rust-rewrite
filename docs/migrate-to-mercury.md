@@ -19,7 +19,11 @@ Mercury can copy one chat, a set of search results or every conversation in a He
 
 ## Import all sessions from chat or the command line
 
+Import into a local profile. Settings disables both single and bulk imports while connected to a remote gateway. If you switch away during a copy, it finishes in the original local profile. Switch back to see those chats.
+
 In a local desktop chat, send `import all sessions from ~/.hermes/state.db` as a message by itself. Use the full path to your own file or a path starting with `~/`. Mercury opens the import panel and copies the conversations locally. The command works without a provider and keeps the path out of the model request.
+
+Mercury expands `~/` using your operating system’s home directory. If it cannot find that directory, supply the full path.
 
 An agent with local shell access can run `mercury gateway import-sessions --all "/path/to/state.db" --json`. See the [standalone CLI and destination options](../crates/gateway/README.md#import-local-session-history).
 

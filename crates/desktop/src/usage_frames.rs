@@ -568,8 +568,8 @@ impl State {
     }
 }
 
-/// The raw listener and the window share one collector. Sending a message for a redraw would
-/// make iced rebuild the window and request another redraw, even when the user is idle.
+/// The raw listener and the window share one collector. Recording a frame here
+/// avoids scheduling another UI update for every redraw that iced delivers.
 #[derive(Clone)]
 pub(super) struct Collector(Arc<Mutex<State>>);
 
@@ -986,7 +986,7 @@ mod tests {
         });
     }
 
-    /// Drive the real listener to completion. Even one UI message would schedule a new draw.
+    /// Count UI messages from a single redraw independently of the platform's frame rate.
     fn redraw(app: &Mercury, window: iced::window::Id, ms: u64) {
         use iced::advanced::subscription::{Event, into_recipes};
         use iced::futures::{FutureExt, StreamExt, stream};

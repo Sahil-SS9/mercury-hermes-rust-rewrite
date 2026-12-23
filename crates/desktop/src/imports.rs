@@ -98,7 +98,7 @@ impl ImportPanel {
             self.source = None;
             self.query.clear();
             self.path = path;
-            let file = expand_path(&self.path);
+            let file = self.path.clone();
             self.working = Some(tr("Copying conversations…"));
             return Ok(copy_task(move || {
                 load_source(&file)?.copy_matching(&library, project_id.as_deref(), "")
@@ -174,7 +174,7 @@ impl ImportPanel {
                         Some(tr("Choose a state.db file or enter its full path.").into());
                     return (Task::none(), None);
                 }
-                let path = expand_path(self.path.trim());
+                let path = self.path.trim().to_owned();
                 self.working = Some(tr("Reading the selected history…"));
                 self.source = None;
                 self.result = None;
@@ -231,9 +231,10 @@ impl ImportPanel {
     pub(crate) fn view<'a>(
         &'a self,
         project: Option<&Project>,
-        running: bool,
+        blocker: Option<&'static str>,
     ) -> Element<'a, Message> {
         let busy = self.busy();
+        let can_import = !busy && blocker.is_none();
         let destination = project
             .map(|project| crate::tr_format!("Destination workspace: {}", "目标工作区：{}", "目標工作區：{}", project.name))
             .unwrap_or_else(|| tr("Destination: chats without a workspace").into());
@@ -269,6 +270,9 @@ impl ImportPanel {
         ]
         .spacing(18);
 
+        if let Some(reason) = blocker {
+            content = content.push(text(reason).size(12).style(muted));
+        }
         if let Some(working) = self.working {
             content = content.push(text(working).size(12).style(muted));
         }
@@ -318,21 +322,14 @@ impl ImportPanel {
             );
             result = result.push(
                 button(tr("Open imported chat"))
-                    .on_press_maybe((!running && !busy).then_some(Message::OpenImported)),
+                    .on_press_maybe(can_import.then_some(Message::OpenImported)),
             );
-            if running {
-                result = result.push(
-                    text(tr("Finish the active response before opening another session."))
-                        .size(12)
-                        .style(muted),
-                );
-            }
             content = content.push(container(result).padding([10, 0]).width(Length::Fill));
         }
         if let Some(source) = &self.source {
             let matches = matching_tips(&source.conversations, &self.query);
             let mut list = column![
-                self.session_header(running, matches.len()),
+                self.session_header(can_import && !matches.is_empty()),
                 text(crate::tr_format!(
                     "{} matching conversations · {} total", "匹配 {} 条对话，共 {} 条", "符合 {} 條對話，共 {} 條",
                     matches.len(),
@@ -391,7 +388,7 @@ impl ImportPanel {
                         row![
                             metadata,
                             button(label).on_press_maybe(
-                                (!busy && !running).then(|| Message::Import(Selection::Single(session.id.clone())))
+                                can_import.then(|| Message::Import(Selection::Single(session.id.clone())))
                             ),
                         ]
                         .spacing(16)
@@ -403,13 +400,6 @@ impl ImportPanel {
             }
             if matches.len() > VISIBLE_SESSIONS {
                 list = list.push(text(crate::tr_format!("Showing the first {VISIBLE_SESSIONS} matches. Refine your search to find another session.", "显示前 {VISIBLE_SESSIONS} 条匹配结果。请缩小搜索范围以查找其他会话。", "顯示前 {VISIBLE_SESSIONS} 條符合結果。請縮小搜尋範圍以尋找其他工作階段。")).size(12).style(muted));
-            }
-            if running {
-                list = list.push(
-                    text(tr("Finish the active response before importing a session."))
-                        .size(12)
-                        .style(muted),
-                );
             }
             content = content.push(container(list).padding(2).width(Length::Fill));
         }
@@ -425,9 +415,8 @@ impl ImportPanel {
             .into()
     }
 
-    fn session_header(&self, running: bool, matches: usize) -> Element<'_, Message> {
+    fn session_header(&self, enabled: bool) -> Element<'_, Message> {
         let label = if self.query.trim().is_empty() { tr("Import all") } else { tr("Import matching") };
-        let enabled = !self.busy() && !running && matches > 0;
         row![
             text(tr("Sessions")).size(14).font(semibold()).width(Length::Fill),
             button(label).on_press_maybe(enabled.then_some(Message::Import(Selection::Matching))),
@@ -493,8 +482,9 @@ fn muted(theme: &Theme) -> iced::widget::text::Style {
     }
 }
 
-fn load_source(path: &Path) -> Result<LoadedSource, String> {
-    let history = UpstreamHistory::open(path)
+fn load_source(value: &str) -> Result<LoadedSource, String> {
+    let path = expand_path(value, std::env::home_dir)?;
+    let history = UpstreamHistory::open(&path)
         .map_err(|error| crate::tr_format!("Could not read this history file: {error:#}", "无法读取此历史记录文件：{error:#}", "無法讀取此歷史記錄檔案：{error:#}"))?;
     let conversations = history
         .conversations()
@@ -523,13 +513,15 @@ pub(crate) fn command_path(prompt: &str) -> Option<&str> {
     ((file.is_absolute() || path.starts_with("~/")) && file.file_name()? == "state.db").then_some(path)
 }
 
-fn expand_path(value: &str) -> PathBuf {
-    if (value == "~" || value.starts_with("~/"))
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return Path::new(&home).join(value.trim_start_matches('~').trim_start_matches('/'));
-    }
-    PathBuf::from(value)
+fn expand_path(value: &str, home: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    let Ok(relative) = path.strip_prefix("~") else {
+        return Ok(path.to_owned());
+    };
+    let home = home()
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| tr("Could not find your home directory").to_owned())?;
+    Ok(home.join(relative))
 }
 
 fn short_label(value: &str, limit: usize) -> String {
@@ -562,6 +554,20 @@ fn matching_tips<'a>(chats: &'a [Vec<UpstreamSession>], query: &str) -> Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilde_paths_need_an_absolute_platform_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        assert_eq!(
+            expand_path("~/state.db", || Some(home.clone())).unwrap(),
+            home.join("state.db")
+        );
+        for unavailable in [None, Some(PathBuf::new()), Some(PathBuf::from("relative"))] {
+            assert!(expand_path("~/state.db", || unavailable).is_err());
+        }
+        assert_eq!(expand_path("state.db", || None).unwrap(), Path::new("state.db"));
+    }
 
     #[test]
     fn only_a_direct_request_for_a_history_file_is_a_command() {

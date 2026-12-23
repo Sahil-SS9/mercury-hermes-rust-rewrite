@@ -2,7 +2,7 @@
 use super::existing_dir;
 use anyhow::{Context, Result, bail, ensure};
 use mercury_library::{BatchImportReport, Library, UpstreamHistory};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 const HELP: &str =
     "Usage: mercury-gateway import-sessions --all PATH [--data-dir DIR] [--project ID] [--json]
@@ -42,6 +42,24 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     Ok(Some(options))
 }
 
+fn check_destination(source: &Path, root: &Path) -> Result<()> {
+    // Creating a missing directory can make `missing/..` resolve to an existing
+    // profile. Refuse ambiguous roots before Library::open creates anything.
+    ensure!(
+        root.try_exists()? || !root.components().any(|part| part == Component::ParentDir),
+        "Use a resolved destination directory without missing components before '..'"
+    );
+    let destination = root.join(mercury_engine::db::FILE);
+    if destination.try_exists()? {
+        ensure!(
+            !same_file::is_same_file(source, &destination)
+                .context("Could not compare the history file and destination database")?,
+            "The history file and destination database must be different files"
+        );
+    }
+    Ok(())
+}
+
 fn execute(options: Options) -> Result<BatchImportReport> {
     let source = options
         .source
@@ -55,6 +73,7 @@ fn execute(options: Options) -> Result<BatchImportReport> {
         Some(root) => root,
         None => existing_dir()?,
     };
+    check_destination(history.database(), &root)?;
     let library = Library::open(root)?;
     if let Some(id) = &options.project {
         ensure!(
@@ -116,6 +135,63 @@ mod tests {
         ] {
             assert!(parse(arguments(args)).is_err());
         }
+    }
+
+    #[test]
+    fn the_destination_cannot_alias_or_modify_the_history_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join(mercury_engine::db::FILE);
+        Connection::open(&source)
+            .unwrap()
+            .execute_batch(
+                "
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+            INSERT INTO sessions VALUES ('a','cli',1);
+            INSERT INTO messages VALUES (1,'a','user','example');
+        ",
+            )
+            .unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let alias = root.join("alias.db");
+        std::fs::hard_link(&source, &alias).unwrap();
+        let import = |path: &Path, destination: &Path| {
+            execute(Options {
+                source: Some(path.to_owned()),
+                root: Some(destination.to_owned()),
+                ..Options::default()
+            })
+        };
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        for (path, destination) in [
+            (&source, root.to_owned()),
+            (&alias, root.to_owned()),
+            (&source, child.join("..")),
+            (&source, root.join("missing").join("..")),
+        ] {
+            let error = import(path, &destination)
+                .err()
+                .expect("must reject aliases");
+            assert!(error.to_string().contains("destination"), "{error:#}");
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            assert!(!root.join("sessions").exists());
+            assert!(!root.join("missing").exists());
+        }
+
+        let destination = root.join("separate");
+        let report = import(&source, &destination).unwrap();
+        assert_eq!((report.imported, report.failed), (1, 0));
+        assert_eq!(
+            Library::open(destination)
+                .unwrap()
+                .sessions(None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
     }
 
     #[test]

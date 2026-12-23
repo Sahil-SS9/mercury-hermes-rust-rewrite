@@ -19,7 +19,7 @@ fn source(dir: &Path) -> PathBuf {
 
 fn panel(app: &Mercury) -> Element<'_, Message> {
     app.imports
-        .view(app.project.as_ref(), app.running)
+        .view(app.project.as_ref(), app.import_blocker())
         .map(Message::Import)
 }
 
@@ -73,6 +73,87 @@ async fn buttons_copy_the_filter_then_the_rest_of_the_same_snapshot() {
             .iter()
             .any(|s| s == "Open imported chat")
     );
+    assert_eq!(window.app.sessions.len(), 2);
+}
+
+#[tokio::test]
+async fn switching_routes_blocks_queued_imports_but_settles_an_active_copy() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path());
+    let (app, _boot) = Mercury::new();
+    let mut window = Window::from_app(app);
+    window.dispatch(Message::Import(Import::PathChanged(
+        path.display().to_string(),
+    )));
+    window.dispatch(Message::Import(Import::Load));
+    window.until(|app| !app.imports.busy()).await;
+    let single = click_label(panel(&window.app), "Import");
+    let bulk = click_label(panel(&window.app), "Import all");
+    assert!(!single.is_empty() && !bulk.is_empty());
+
+    window.app.connections.config.mode = connections::Mode::Remote;
+    for label in ["Import", "Import all"] {
+        assert!(click_label(panel(&window.app), label).is_empty());
+    }
+    for action in single.into_iter().chain(bulk) {
+        window.dispatch(action);
+        assert!(!window.app.imports.busy());
+    }
+    assert!(
+        window
+            .app
+            .library
+            .as_ref()
+            .unwrap()
+            .sessions(None)
+            .unwrap()
+            .is_empty()
+    );
+
+    window.app.connections.config.mode = connections::Mode::Local;
+    for action in click_label(panel(&window.app), "Import all") {
+        window.dispatch(action);
+    }
+    assert!(window.app.imports.busy());
+    window.app.connections.config.mode = connections::Mode::Remote;
+    window.until(|app| !app.imports.busy()).await;
+    assert_eq!(
+        window
+            .app
+            .library
+            .as_ref()
+            .unwrap()
+            .sessions(None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(window.app.sessions.is_empty());
+    assert!(
+        element_texts(panel(&window.app))
+            .iter()
+            .any(|s| s == "2 imported · 0 already imported · 0 failed")
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn composer_expands_the_windows_profile_without_a_unix_home() {
+    let profile = tempfile::tempdir().unwrap();
+    source(profile.path());
+    if !in_profile_with(&[
+        ("USERPROFILE", profile.path().to_str().unwrap()),
+        ("HOME", ""),
+    ]) {
+        return;
+    }
+    let (app, _boot) = Mercury::new();
+    let mut window = Window::from_app(app);
+    window.send("import all sessions from ~/state.db");
+    window.until(|app| !app.imports.busy()).await;
     assert_eq!(window.app.sessions.len(), 2);
 }
 

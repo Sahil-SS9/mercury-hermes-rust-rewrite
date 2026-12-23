@@ -134,7 +134,7 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
             (
                 tr("Import"),
                 app.imports
-                    .view(app.project.as_ref(), app.running)
+                    .view(app.project.as_ref(), app.import_blocker())
                     .map(Message::Import),
             )
         } else {

@@ -1008,26 +1008,44 @@ impl Mercury {
             Message::WorkspaceMemorySynced,
         )
     }
+    fn local_import_route(&self) -> bool {
+        self.connections.config.mode == connections::Mode::Local && !self.chat.is_remote()
+    }
+
+    fn import_blocker(&self) -> Option<&'static str> {
+        if !self.local_import_route() {
+            Some(tr("Open a local profile first"))
+        } else if self.running {
+            Some(tr("Finish the active response before importing a session."))
+        } else {
+            None
+        }
+    }
+
     fn update_import(&mut self, action: imports::Message) -> Task<Message> {
+        // A click can arrive after switching routes. Still accept completions
+        // so a copy already in flight can clear its busy state.
+        if matches!(action, imports::Message::Import(_) | imports::Message::OpenImported)
+            && let Some(reason) = self.import_blocker()
+        {
+            self.note(reason);
+            return Task::none();
+        }
         let finished = matches!(action, imports::Message::Imported(_));
         let project = self.project.as_ref().map(|p| p.id.clone());
         let (task, selected) = self.imports.update(action, self.library.clone(), project);
-        if finished {
+        if finished && self.local_import_route() {
             self.refresh_sessions();
         }
-        if let Some(selected) = selected && !self.running {
+        if let Some(selected) = selected {
             self.open_chat(selected);
         }
         task.map(Message::Import)
     }
 
     fn import_from_composer(&mut self, path: &str) -> Task<Message> {
-        if self.running {
-            self.note(tr("Finish the active response before importing a session."));
-            return Task::none();
-        }
-        if self.connections.config.mode != connections::Mode::Local || self.chat.is_remote() {
-            self.note(tr("Open a local profile first"));
+        if let Some(reason) = self.import_blocker() {
+            self.note(reason);
             return Task::none();
         }
         if self.imports.busy() || self.slash.history_busy == Some(self.run_id) {
