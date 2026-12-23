@@ -104,16 +104,6 @@ pub(crate) fn parse_payload_limit_bytes(message: &str) -> Option<usize> {
     smallest
 }
 
-/// A route identity for the shrink cache: what the provider and model name the endpoint by.
-fn route_key(provider: &Provider) -> (String, String, String) {
-    let config = provider.config();
-    (
-        format!("{:?}", config.kind).to_ascii_lowercase(),
-        config.base_url.trim().trim_end_matches('/').to_ascii_lowercase(),
-        config.model.trim().to_ascii_lowercase(),
-    )
-}
-
 fn url_digest(url: &str) -> [u8; 32] {
     let value = digest(&SHA256, url.as_bytes());
     let mut key = [0u8; 32];
@@ -129,14 +119,14 @@ struct ShrunkEntry {
 /// Route-scoped memory of shrunk data URLs, bounded and preferring entries still in a request.
 #[derive(Default)]
 pub(crate) struct ImageShrinks {
-    routes: HashMap<(String, String, String), VecDeque<ShrunkEntry>>,
+    routes: HashMap<[u8; 32], VecDeque<ShrunkEntry>>,
 }
 
 impl ImageShrinks {
     /// Replay remembered shrinks for this route onto the request copy, returning how many
     /// image parts changed.
     pub(crate) fn apply(&self, messages: &mut [Value], provider: &Provider) -> usize {
-        let Some(entries) = self.routes.get(&route_key(provider)) else { return 0 };
+        let Some(entries) = self.routes.get(&provider.route_identity()) else { return 0 };
         let mut replaced = 0;
         for (slot, url) in image_slots(messages) {
             let digest = url_digest(&url);
@@ -156,7 +146,7 @@ impl ImageShrinks {
             .filter(|(original, shrunk)| !original.is_empty() && !shrunk.is_empty() && original != shrunk)
             .collect();
         if usable.is_empty() { return; }
-        let entries = self.routes.entry(route_key(provider)).or_default();
+        let entries = self.routes.entry(provider.route_identity()).or_default();
         let mut touched: HashSet<[u8; 32]> = HashSet::new();
         for (original, shrunk) in usable {
             let mut chained = false;
@@ -539,6 +529,16 @@ mod tests {
         }).unwrap()
     }
 
+    fn provider_with_group(base_url: &str, model: &str, group: &str) -> Provider {
+        Provider::new_with_options(Config {
+            base_url: base_url.into(), model: model.into(), api_key: String::new(),
+            kind: Default::default(), cliproxyapi: None, commandcode_env_zdr: None,
+        }, crate::models::GenerationOptions {
+            provider_group: Some(group.into()),
+            ..Default::default()
+        }).unwrap()
+    }
+
     fn noise_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
         use image::{
             ExtendedColorType, ImageEncoder, Rgb, RgbImage,
@@ -655,18 +655,25 @@ mod tests {
     }
 
     #[test]
-    fn route_keys_normalize_endpoint_and_model() {
-        let plain = provider("http://127.0.0.1:1/v1", "model-a");
-        let loud = provider("  HTTP://127.0.0.1:1/V1/  ", " Model-A ");
-        assert_eq!(route_key(&plain), ("auto".to_owned(), "http://127.0.0.1:1/v1".to_owned(), "model-a".to_owned()));
-        assert_eq!(route_key(&plain), route_key(&loud));
-        assert_ne!(route_key(&plain), route_key(&provider("http://127.0.0.1:2/v1", "model-a")));
-        assert_ne!(route_key(&plain), route_key(&provider("http://127.0.0.1:1/v1", "model-b")));
+    fn route_keys_keep_case_sensitive_path_model_and_provider_group() {
+        let plain = provider("http://127.0.0.1:1/TenantA/v1", "Model-A");
+        let same = provider("http://127.0.0.1:1/TenantA/v1", "Model-A");
+        assert_eq!(plain.route_identity(), same.route_identity());
+        assert_ne!(plain.route_identity(), provider("http://127.0.0.1:1/tenanta/v1", "Model-A").route_identity(),
+            "path case is part of the route");
+        assert_ne!(plain.route_identity(), provider("http://127.0.0.1:1/TenantA/v1", "model-a").route_identity(),
+            "model case is part of the route");
+        assert_ne!(plain.route_identity(), provider_with_group("http://127.0.0.1:1/TenantA/v1", "Model-A", "group-a").route_identity(),
+            "provider group is part of the route");
+        assert_ne!(
+            provider_with_group("http://127.0.0.1:1/TenantA/v1", "Model-A", "group-a").route_identity(),
+            provider_with_group("http://127.0.0.1:1/TenantA/v1", "Model-A", "group-b").route_identity(),
+        );
         let command_code = Provider::new(Config {
-            base_url: "http://127.0.0.1:1/v1".into(), model: "model-a".into(), api_key: "fixture-token".into(),
+            base_url: "http://127.0.0.1:1/TenantA/v1".into(), model: "Model-A".into(), api_key: "fixture-token".into(),
             kind: crate::ProviderKind::CommandCode, cliproxyapi: None, commandcode_env_zdr: None,
         }).unwrap();
-        assert_ne!(route_key(&plain), route_key(&command_code), "provider kind is part of the route");
+        assert_ne!(plain.route_identity(), command_code.route_identity(), "provider kind/setup is part of the route");
     }
 
     #[test]
@@ -925,23 +932,38 @@ mod tests {
 
     #[test]
     fn cache_records_applies_and_scopes_by_route() {
-        let route = provider("http://127.0.0.1:1/v1", "model-a");
-        let noisy = provider("  HTTP://127.0.0.1:1/V1/  ", " Model-A ");
-        let other_endpoint = provider("http://127.0.0.1:2/v1", "model-a");
-        let other_model = provider("http://127.0.0.1:1/v1", "model-b");
+        let route = provider("http://127.0.0.1:1/TenantA/v1", "Model-A");
+        let same = provider("http://127.0.0.1:1/TenantA/v1", "Model-A");
+        let other_path_case = provider("http://127.0.0.1:1/tenanta/v1", "Model-A");
+        let other_model_case = provider("http://127.0.0.1:1/TenantA/v1", "model-a");
+        let other_group = provider_with_group("http://127.0.0.1:1/TenantA/v1", "Model-A", "group-a");
+        let other_endpoint = provider("http://127.0.0.1:2/TenantA/v1", "Model-A");
+        let other_model = provider("http://127.0.0.1:1/TenantA/v1", "Model-B");
         let orig = vec!["data:image/png;base64,ORIG_ONE".to_owned(), "data:image/png;base64,ORIG_TWO".to_owned()];
         let shrunk = vec!["data:image/jpeg;base64,ONE".to_owned(), "data:image/jpeg;base64,TWO".to_owned()];
         let mut cache = ImageShrinks::default();
         cache.record(&route, &replacement_pairs(&orig, &shrunk), &[]);
         let mut messages = image_messages(&orig);
-        assert_eq!(cache.apply(&mut messages, &noisy), 2, "case and trailing slash normalize to the same route");
+        assert_eq!(cache.apply(&mut messages, &same), 2, "the same resolved route replays cached shrinks");
         assert_eq!(messages[0]["content"][0]["image_url"]["url"], "data:image/jpeg;base64,ONE");
         assert_eq!(messages[0]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,TWO");
-        assert_eq!(cache.apply(&mut messages, &noisy), 0, "already shrunk urls are not remapped");
+        assert_eq!(cache.apply(&mut messages, &same), 0, "already shrunk urls are not remapped");
+        for (label, other) in [
+            ("path case", &other_path_case),
+            ("model case", &other_model_case),
+            ("provider group", &other_group),
+            ("endpoint", &other_endpoint),
+            ("model", &other_model),
+        ] {
+            let mut first_attempt = image_messages(&orig);
+            assert_eq!(cache.apply(&mut first_attempt, other), 0,
+                "{label} must not inherit another route's shrunk images");
+            assert_eq!(first_attempt[0]["content"][0]["image_url"]["url"], orig[0],
+                "{label} keeps the first original");
+            assert_eq!(first_attempt[0]["content"][1]["image_url"]["url"], orig[1],
+                "{label} keeps the second original");
+        }
         let mut elsewhere = image_messages(&orig);
-        assert_eq!(cache.apply(&mut elsewhere, &other_endpoint), 0);
-        assert_eq!(elsewhere[0]["content"][0]["image_url"]["url"], orig[0]);
-        assert_eq!(cache.apply(&mut elsewhere, &other_model), 0);
         assert_eq!(cache.apply(&mut elsewhere, &route), 2);
         let mut tool = vec![json!({"role":"tool","tool_call_id":"c1","content":"See media",
             "tool_media":{"parts":[{"type":"media","mime":"image/png","name":"a.png","data":"ORIG_TOOL"}]}})];

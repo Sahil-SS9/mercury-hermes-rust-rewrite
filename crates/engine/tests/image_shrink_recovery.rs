@@ -460,7 +460,7 @@ async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_res
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let profile = tempdir().unwrap();
     mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
-        "fallback_providers": [{"provider": "chat", "model": "secondary"}],
+        "fallback_providers": [{"provider": "chat", "model": "GEMINI-BODY-CAP"}],
     }).as_object().unwrap()).unwrap();
     let dir = profile.path().join("chat");
     std::fs::create_dir_all(&dir).unwrap();
@@ -487,7 +487,7 @@ async fn a_fallback_after_a_byte_cap_keeps_compaction_restores_originals_and_res
         .map(|(_, request)| request)
         .collect();
     let secondary: Vec<&Value> = requests.iter()
-        .filter(|(model, request)| model == "secondary" && assistant_images(request).len() == 2)
+        .filter(|(model, request)| model == "GEMINI-BODY-CAP" && assistant_images(request).len() == 2)
         .map(|(_, request)| request)
         .collect();
     assert!(primary.len() >= 2, "primary tried shrinking images before compaction: {}", primary.len());
