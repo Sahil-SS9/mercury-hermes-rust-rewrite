@@ -3,7 +3,7 @@
 use super::{MemoryQuery, MemoryTool, safe_query};
 use crate::{context, inference::ProviderRoute, memory_capture, privacy, provider::Provider, settings::ProfileSettings};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct ContextProjection {
@@ -15,6 +15,28 @@ pub struct ContextProjection {
 pub struct ContextHandoff {
     pub operation: String,
     pub tools: Vec<MemoryTool>,
+}
+
+/// Keep the pinned schemas intact. Only the request carrying checked evidence
+/// can offer follow-ups early. Dispatch still requires confirmed delivery.
+pub(crate) fn request_tools<'a>(
+    snapshot: &'a crate::history::PromptSnapshot,
+    active: Option<&[MemoryTool]>,
+    handoff: Option<&ContextHandoff>,
+) -> Cow<'a, [Value]> {
+    let owned = |name: &str| snapshot.owners.get(name).is_some_and(|owner| owner == "native-memory");
+    if !owned(MemoryTool::Context.name()) {
+        return Cow::Borrowed(&snapshot.tools);
+    }
+    let allowed = handoff.map_or(active.unwrap_or_default(), |prepared| prepared.tools.as_slice());
+    let visible = |spec: &Value| {
+        let name = spec["function"]["name"].as_str().unwrap_or_default();
+        !owned(name) || allowed.iter().any(|tool| tool.name() == name)
+    };
+    if snapshot.tools.iter().all(visible) {
+        return Cow::Borrowed(&snapshot.tools);
+    }
+    Cow::Owned(snapshot.tools.iter().filter(|spec| visible(spec)).cloned().collect())
 }
 
 pub(crate) async fn memory_notice(
