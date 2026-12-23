@@ -958,6 +958,43 @@ mod tests {
     }
 
     #[test]
+    fn a_window_keeps_its_listener_until_the_collector_changes() {
+        use iced::advanced::subscription::{Hasher, into_recipes};
+        use std::hash::Hasher as _;
+
+        let window = iced::window::Id::unique();
+        let identity = |collector: &Collector| {
+            let mut hasher = Hasher::default();
+            let listener = collector.listen(Some(window), false);
+            into_recipes(listener).pop().unwrap().hash(&mut hasher);
+            hasher.finish()
+        };
+        let collector = || Collector(Arc::new(Mutex::new(State::open(None, Utc::now()))));
+        let first = collector();
+        assert_eq!(identity(&first), identity(&first.clone()));
+        assert_ne!(identity(&first), identity(&collector()));
+    }
+
+    #[test]
+    fn the_test_desktop_never_claims_a_finished_day_for_live_delivery() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let (_dir, path) = scope(Some("shared"));
+            let now = Utc::now();
+            let yesterday = (now - chrono::Duration::days(1)).date_naive().to_string();
+            let mut state = State::open(Some(path.clone()), now);
+            state.freeze(mine(&yesterday, 60_000, &[]));
+            app.usage_frames = Collector(Arc::new(Mutex::new(state)));
+
+            let task = update(&mut app, Action::Deliver);
+            assert_eq!(task.units(), 0);
+            assert!(!app.usage_frames.lock().sending);
+            assert!(read(&journal_path(&path)).claims.is_empty());
+            assert_eq!(app.usage_frames.lock().claim(now).unwrap().0.day, yesterday);
+        });
+    }
+
+    #[test]
     fn only_a_redraw_of_the_main_window_counts_as_one_of_this_desktops_frames() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = Mercury::new();

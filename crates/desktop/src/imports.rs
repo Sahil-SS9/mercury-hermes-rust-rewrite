@@ -591,6 +591,9 @@ mod tests {
         assert_eq!(command_path(&format!("Import all sessions from \"{path}\"")), Some(path));
         assert_eq!(command_path("import all sessions from ~/profile/state.db"), Some("~/profile/state.db"));
         for prompt in [
+            "export all sessions from ~/profile/state.db",
+            "import all sessions from ~/profile\nwith-break/state.db",
+            "import all sessions from ~/profile\rwith-break/state.db",
             "How do I import all sessions from ~/profile/state.db?",
             "import all sessions from ~/profile/state.db and summarize them",
             "import all sessions from ~/profile/state.db\nthen do something else",

@@ -496,6 +496,26 @@ fn older_optional_columns_and_literal_content_remain_compatible() {
 }
 
 #[test]
+fn source_protection_tracks_only_present_sqlite_companions_after_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("stock.history.db");
+    drop(synthetic_database(&path));
+    let source = UpstreamHistory::open(&path).unwrap();
+    assert_eq!(source.source_files().unwrap(), [path.clone()]);
+
+    // A writer may create a companion after the picker took its snapshot.
+    let companions = ["-wal", "-shm", "-journal"]
+        .map(|suffix| root.join(format!("stock.history.db{suffix}")));
+    for file in &companions {
+        std::fs::write(file, b"fixture").unwrap();
+    }
+    let mut expected = vec![path];
+    expected.extend(companions);
+    assert_eq!(source.source_files().unwrap(), expected);
+}
+
+#[test]
 fn stock_import_hides_model_only_rows_with_legacy_metadata() {
     let temporary = tempfile::tempdir().unwrap();
     let source_path = temporary.path().join("source.db");

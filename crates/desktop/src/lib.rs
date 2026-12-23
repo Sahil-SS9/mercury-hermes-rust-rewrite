@@ -235,7 +235,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let role = command.as_deref().and_then(std::ffi::OsStr::to_str);
     if matches!(role, Some("gateway" | "-h" | "--help" | "-V" | "--version")) {
         #[cfg(windows)]
-        local_gateway::attach_cli_console(role);
+        {
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                System::Console::{
+                    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+                },
+            };
+            // The GUI executable can start without a console. Preserve inherited pipes and files.
+            let [missing_output, missing_error] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+                let handle = unsafe { GetStdHandle(stream) };
+                [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
+            });
+            local_gateway::attach_cli_console(
+                role, std::env::args_os().nth(2).as_deref(), [missing_output, missing_error],
+                || unsafe { AttachConsole(ATTACH_PARENT_PROCESS); },
+            );
+        }
         if role != Some("gateway") {
             println!("Mercury {}", updates::current());
             if matches!(role, Some("-h" | "--help")) {
@@ -1017,58 +1033,6 @@ impl Mercury {
     }
     fn local_import_route(&self) -> bool {
         self.connections.config.mode == connections::Mode::Local && !self.chat.is_remote()
-    }
-
-    fn import_blocker(&self) -> Option<&'static str> {
-        if !self.local_import_route() {
-            Some(tr("Open a local profile first"))
-        } else if self.running {
-            Some(tr("Finish the active response before importing a session."))
-        } else {
-            None
-        }
-    }
-
-    fn update_import(&mut self, action: imports::Message) -> Task<Message> {
-        // A click can arrive after switching routes. Still accept completions
-        // so a copy already in flight can clear its busy state.
-        if matches!(action, imports::Message::Import(_) | imports::Message::OpenImported)
-            && let Some(reason) = self.import_blocker()
-        {
-            self.note(reason);
-            return Task::none();
-        }
-        let finished = matches!(action, imports::Message::Imported(_));
-        let project = self.project.as_ref().map(|p| p.id.clone());
-        let (task, selected) = self.imports.update(action, self.library.clone(), project);
-        if finished && self.local_import_route() {
-            self.refresh_sessions();
-        }
-        if let Some(selected) = selected {
-            self.open_chat(selected);
-        }
-        task.map(Message::Import)
-    }
-
-    fn import_from_composer(&mut self, path: &str) -> Task<Message> {
-        if let Some(reason) = self.import_blocker() {
-            self.note(reason);
-            return Task::none();
-        }
-        if self.imports.busy() || self.slash.history_busy == Some(self.run_id) {
-            self.note(tr("Wait for the chat history update to finish."));
-            return Task::none();
-        }
-        if self.draft_files.pending > 0 || !self.draft_files.files.is_empty() {
-            self.note(tr("Remove attachments before importing sessions."));
-            return Task::none();
-        }
-        self.composer = text_editor::Content::new();
-        let _ = self.save_draft();
-        self.slash.reset_picker();
-        let open = self.update(Message::Navigate(Screen::Import));
-        let copy = self.update_import(imports::Message::Import(imports::Selection::File(path.to_owned())));
-        Task::batch([open, copy])
     }
 
     fn send(&mut self) -> Task<Message> {

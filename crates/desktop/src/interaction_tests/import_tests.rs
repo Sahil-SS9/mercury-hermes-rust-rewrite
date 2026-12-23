@@ -74,6 +74,9 @@ async fn buttons_copy_the_filter_then_the_rest_of_the_same_snapshot() {
             .any(|s| s == "Open imported chat")
     );
     assert_eq!(window.app.sessions.len(), 2);
+    window.app.sessions.clear();
+    window.dispatch(Message::Import(Import::Search(String::new())));
+    assert!(window.app.sessions.is_empty(), "editing a filter must not republish the catalog");
 }
 
 #[tokio::test]
@@ -119,7 +122,9 @@ async fn switching_routes_blocks_queued_imports_but_settles_an_active_copy() {
     }
     assert!(window.app.imports.busy());
     window.app.connections.config.mode = connections::Mode::Remote;
+    window.app.has_archived_sessions = true;
     window.until(|app| !app.imports.busy()).await;
+    assert!(window.app.has_archived_sessions, "a local copy cannot refresh the remote catalog");
     assert_eq!(
         window
             .app
@@ -177,7 +182,14 @@ async fn explicit_composer_import_uses_the_local_library_without_a_provider() {
     assert_eq!(window.app.composer.text().trim(), prompt);
     assert!(!window.app.imports.busy());
     window.app.running = false;
+    let file = path.to_str().unwrap();
+    window.app.slash.history_busy = Some(window.app.run_id);
+    assert_eq!(window.app.import_from_composer(file).units(), 0);
+    assert_eq!(window.app.composer.text().trim(), prompt);
+    assert!(!window.app.imports.busy());
+    window.app.slash.history_busy = None;
     window.app.draft_files.pending = 1;
+    assert_eq!(window.app.import_from_composer(file).units(), 0);
     window.send(&prompt);
     assert!(!window.app.imports.busy());
     assert_eq!(window.app.composer.text().trim(), prompt);
@@ -185,6 +197,7 @@ async fn explicit_composer_import_uses_the_local_library_without_a_provider() {
     window.dispatch(Message::Submit(chat_view::Delivery::Queue));
     assert_eq!(window.app.screen, Screen::Import);
     assert!(window.app.imports.busy());
+    assert_eq!(window.app.import_from_composer(file).units(), 0);
     window.until(|app| !app.imports.busy()).await;
     assert_eq!(window.app.sessions.len(), 2);
     assert!(window.app.composer.text().trim().is_empty());
