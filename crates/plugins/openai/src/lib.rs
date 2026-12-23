@@ -1,17 +1,28 @@
-//! Opt-in, non-streaming Chat Completions and model discovery.
+//! Profile-gated Chat Completions, Responses and model discovery.
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path as RoutePath, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use mercury_gateway_core::rest::inbound::{
-    Adapter, Failure, ImageDataPart, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES,
-    MAX_ATTACHMENTS, Service, Submission,
+    Adapter, Caller, Failure, ImageDataPart, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES,
+    MAX_ATTACHMENTS, Mode, Service, Submission, Ticket,
 };
 use serde_json::{Value, json};
 mod request;
+mod responses;
+mod stream;
+mod wire;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Chat,
+    Responses,
+}
+
+type Reply = Result<Response, ApiError>;
 #[cfg(test)]
 use request::Parsed;
 use request::parse_messages;
@@ -47,6 +58,9 @@ pub(crate) fn routes() -> Router<Service> {
         .route("/v1/models", get(models))
         .route("/v1/models/{*model_id}", get(model_retrieve))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/responses/{id}", get(responses::retrieve))
+        .route("/v1/responses/{id}/cancel", post(responses::cancel))
 }
 /// An OpenAI-shaped error envelope: `{"error":{message,type,param,code}}`.
 #[derive(Debug)]
@@ -101,7 +115,9 @@ impl ApiError {
             param: param.map(str::to_owned),
         }
     }
+}
 
+impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let error = json!({
             "message": self.message,
@@ -129,8 +145,8 @@ fn model_object(model: &str) -> Value {
         "parent": null,
         "mercury_capabilities": {
             "chat_completions": true,
-            "responses": false,
-            "streaming": false,
+            "responses": true,
+            "streaming": true,
             "client_tools": false,
             "response_formats": ["text"],
         },
@@ -207,13 +223,53 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
 }
 async fn chat_completions(
     State(shared): State<Service>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
-) -> Response {
-    match chat_completions_inner(shared, &headers, body).await {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
+) -> Reply {
+    let body = completion_body(body)?;
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::invalid("Request body must be a JSON object", None))?;
+    let stream = request::validate_completion_options(object)?;
+    let input = submission(&headers, object)?;
+    let mut ticket = shared.begin(caller, Mode::Chat, input).await?;
+    if stream {
+        let usage = body["stream_options"]["include_usage"] == true;
+        return stream::serve(Protocol::Chat, ticket, usage).await;
     }
+    let state = ticket.wait().await?;
+    let chat = chat_result(&wire::metadata(&ticket), &state)?;
+    with_session(ticket.session_id(), Json(chat).into_response())
+}
+
+fn chat_result(receipt: &Value, state: &Value) -> Result<Value, ApiError> {
+    if state["status"] != "completed" && state["text"].as_str().is_none_or(str::is_empty) {
+        return Err(ApiError::coded(
+            StatusCode::BAD_GATEWAY,
+            "Agent run did not produce a response.",
+            "server_error",
+            "agent_incomplete",
+            None,
+        ));
+    }
+    let content = json!({"role":"assistant","content":state["text"]});
+    let mut chat = wire::chat(receipt, state, content, false, true);
+    if !state["usage"].is_null() {
+        chat["usage"] = state["usage"].clone();
+    }
+    Ok(chat)
+}
+
+fn with_session(session_id: &str, mut response: Response) -> Reply {
+    let session = header::HeaderValue::from_str(session_id)
+        .map_err(|_| ApiError::invalid("Invalid saved session", None))?;
+    response.headers_mut().insert(SESSION_HEADER, session);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 fn completion_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, ApiError> {
@@ -266,17 +322,8 @@ fn completion_request_key(headers: &HeaderMap) -> Result<Option<String>, ApiErro
 
 fn submission(
     headers: &HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: &serde_json::Map<String, Value>,
 ) -> Result<Submission, ApiError> {
-    let body = completion_body(body)?;
-    let Some(body) = body.as_object() else {
-        return Err(ApiError::invalid(
-            "Request body must be a JSON object",
-            None,
-        ));
-    };
-    request::validate_completion_options(body)?;
-
     let requested_model = match body.get("model") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -297,46 +344,6 @@ fn submission(
         images: parsed.prompt_images,
         history: parsed.pairs,
     })
-}
-
-async fn chat_completions_inner(
-    shared: Service,
-    headers: &HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    let input = submission(headers, body)?;
-    let created = now();
-    let finished = shared.submit(input).await?;
-    let completion_id = format!("chatcmpl-{}", finished.id);
-    let session_id = finished.session_id;
-    let model = finished.model;
-    let complete = finished.complete;
-    let mut completion = json!({
-        "id": completion_id,
-        "object": "chat.completion",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": finished.text},
-            "finish_reason": if complete { "stop" } else { "length" },
-        }],
-    });
-    if let Some(usage) = finished.usage {
-        completion["usage"] = usage;
-    }
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (
-                axum::http::HeaderName::from_static("x-hermes-session-id"),
-                session_id.as_str(),
-            ),
-        ],
-        Json(completion),
-    )
-        .into_response())
 }
 
 #[cfg(test)]

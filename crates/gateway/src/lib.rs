@@ -1325,6 +1325,7 @@ struct View {
     /// Identifies this in-memory event buffer, rather than the gateway process.
     /// Reopening an evicted conversation starts a new sequence space.
     replay_epoch: String,
+    run_updates: Option<tokio::sync::watch::Sender<()>>,
     history: History,
     running: bool,
     generation: u64,
@@ -1400,19 +1401,6 @@ impl View {
         if self.queued_claim_failure.as_ref().is_some_and(|failure| failure["admission_id"] == admission) {
             self.queued_claim_failure = None;
         }
-    }
-
-    fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
-        epoch.is_some_and(|epoch| epoch != self.replay_epoch)
-            || (cursor != 0 && epoch.is_none())
-            || cursor > self.sequence
-            || cursor < self.evicted_through
-    }
-
-    fn replay_after(&self, cursor: u64) -> impl Iterator<Item = &Value> {
-        self.replay.iter().filter(move |event| {
-            event["seq"].as_u64().is_some_and(|seq| seq > cursor)
-        })
     }
 }
 
@@ -1863,6 +1851,7 @@ impl Shared {
                 approvals: BTreeMap::new(),
                 authority,
                 replay_epoch: new_id(),
+                run_updates: None,
                 sequence: 0,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -1913,6 +1902,9 @@ impl Shared {
         };
         self.messaging.close_requests(id, &ended);
         view.sequence += 1;
+        if let Some(updates) = &view.run_updates {
+            let _ = updates.send(());
+        }
         let mut params = json!({"type":kind,"session_id":id,"payload":payload,
             "seq":view.sequence,"replay_epoch":view.replay_epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
         if matches!(scope, EventScope::ActiveAdmission)
@@ -4158,8 +4150,8 @@ impl Shared {
         let unattended = admission.unattended
             || admission.channel.as_ref().is_some_and(|policy| !policy.interactive);
         // A manual routine run is still automation: nobody is chatting with it.
-        let silence_eligible = unattended
-            || admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"));
+        let silence_eligible = automation(Some(&admission))
+            || admission.channel.as_ref().is_some_and(|policy| !policy.interactive);
         let mut identity = admission.effect_identity(&self.profile_id, &id);
         // Older receipts predate workspace binding.
         identity.workspace = identity.workspace.or_else(|| {
@@ -4919,7 +4911,9 @@ fn mark_delivery(payload: &mut Value, quiet: bool, steered: bool) {
 
 /// Whether a turn is automation: work the gateway started itself, or a routine run.
 fn automation(receipt: Option<&Receipt>) -> bool {
-    receipt.is_some_and(|receipt| receipt.unattended
+    // An inbound user is waiting for a response even when there is no
+    // interactive tool-approval channel. Keep the approval gate separate.
+    receipt.is_some_and(|receipt| (receipt.unattended && !run_projection::inbound::user_request(receipt))
         || receipt.input_id.as_deref().is_some_and(|id| id.starts_with("cron:")))
 }
 

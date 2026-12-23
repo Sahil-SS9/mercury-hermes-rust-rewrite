@@ -230,7 +230,7 @@ Stock Hermes Desktop's **Session token** mode can connect to the configured publ
 
 A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
 
-### Optional inbound Chat Completions
+### Optional inbound Chat Completions and Responses
 
 The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). Build the executable with the `openai-server` feature, then pass `--openai-server` as the first listener argument for the selected profile. Both steps are required. Outbound model calls and native clients work independently.
 
@@ -238,7 +238,9 @@ The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/
 cargo run --locked -p mercury-gateway --features openai-server --bin mercury-gateway -- --openai-server --host 127.0.0.1 --data-dir /path/to/profile
 ```
 
-The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can start these unattended turns. The plugin translates the request and formats the response.
+The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can use these routes. The plugin maps Chat Completions and Responses to native admissions and observes their receipts. A dropped stream leaves the turn running. Keep the same `Idempotency-Key` when retrying.
+
+Foreground calls run unattended. A Responses request with `background: true` may wait for a native tool approval. Use the session and admission in the response’s `mercury` field with the [HTTP runs](#http-runs) routes below. Only the owner can resolve a current request for its execution generation. The compatibility routes accept no approval or tool result from the client.
 
 ### HTTP runs
 

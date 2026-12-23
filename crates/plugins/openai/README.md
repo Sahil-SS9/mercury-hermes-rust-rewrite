@@ -1,6 +1,6 @@
-# OpenAI-compatible Chat Completions
+# OpenAI-compatible Chat Completions and Responses
 
-Follow the [single-profile startup instructions](../../gateway/README.md#optional-inbound-chat-completions). The default gateway build excludes this plugin. A feature-enabled listener without the flag also leaves the routes unmounted.
+Follow the [single-profile startup instructions](../../gateway/README.md#optional-inbound-chat-completions-and-responses). The default gateway build excludes this plugin. A feature-enabled listener without the flag also leaves the routes unmounted.
 
 Use a profile owner bearer token over the same protected transport as the gateway. `GET /v1/models` lists the configured model and `GET /v1/models/{model_id}` retrieves it. Send a JSON object with `messages` to `POST /v1/chat/completions`. The initial model must match the profile. Supply an `Idempotency-Key` when retrying a request and keep the payload unchanged.
 
@@ -14,6 +14,26 @@ Send each session and idempotency header at most once. Omit the session header t
 
 A new chat saves the provider group with its named endpoint. Reopening that chat retains the original group after a profile change. Without a saved endpoint binding, the gateway resolves the group from the current profile when opening the session.
 
-System instructions become part of the stored prompt. User images must be supported base64 data URLs. The server uses profile generation settings and ignores client sampling overrides. This first implementation rejects streaming, tool history and client-supplied tools. It does not implement the Responses API.
+System instructions become part of the stored prompt. User images must be supported base64 data URLs. The server uses profile generation settings and ignores client sampling overrides. Both protocols reject client tool definitions, tool results and tool history.
+
+## Streaming and retries
+
+Use `stream: true` for an event stream. Chat sends `chat.completion.chunk` objects, a terminal reason and `[DONE]`. Set `stream_options.include_usage` to true for a final usage chunk. Responses sends named events with sequence numbers, content deltas and a terminal response. Read the terminal object to distinguish a completed turn from cancellation or failure. An interrupted connection never authorizes a second tool call.
+
+A retry starts a new observer of the same admission. Use the original session header if you sent one, the same request body and the same key. You may switch between streaming and JSON. A completed retry reads the receipt and can return the full final text in one delta. Replace any partial rendering when reconnecting. If already streamed text differs from the final reply, the stream reports an error so the client can recover the committed text.
+
+## Responses
+
+Send `POST /v1/responses` with `input` as text or a list of messages. Supported content includes text and user images in data URLs. The optional `instructions` field forms part of the stored prompt. Use `X-Hermes-Session-Id` and the next user input for continuation. The server rejects `previous_response_id`, `store: false`, client tool calls and unsupported output formats before submitting the turn.
+
+```json
+{"input":"Describe the current workspace","background":true}
+```
+
+- `GET /v1/responses/{id}` returns the current receipt projection. Add `?stream=true` for a fresh observer. The ID only works for an adapter-owned Responses admission retained by the original profile.
+- `POST /v1/responses/{id}/cancel` stops that background admission. A queued cancellation or an acknowledged interruption yields `cancelled`. An unknown execution outcome yields `failed`. Reusing a settled ID never cancels a later turn.
+- Chat and foreground Responses decline tools requiring approval. Background Responses can wait for the operator. Filter and approve the exact request through the gateway’s [native HTTP controls](../../gateway/README.md#http-runs). The JSON `mercury` field provides `session_id` and `admission_id`. On a stream, use the `X-Hermes-Session-Id` and `X-Mercury-Admission-Id` headers. The server runs approved tools in the session workspace. Completed Responses show paired tool items with redacted arguments and outputs.
+
+For SDK clients, use the listener’s `/v1` base URL, its profile token and a model returned by discovery. The gateway keeps ownership of the model route and tool policy.
 
 Run `cargo test --locked -p mercury-openai-plugin` for parsing and real HTTP integration tests with an isolated provider. Run `cargo test --locked -p mercury-gateway-core --lib capture_images_refuses_over_cap_sets` for attachment staging.

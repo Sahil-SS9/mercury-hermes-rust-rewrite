@@ -446,6 +446,436 @@ fn public_message(mut message: Value, protected: &[&str]) -> Value {
     message
 }
 
+impl View {
+    pub(super) fn observe_run(&mut self) -> tokio::sync::watch::Receiver<()> {
+        self.run_updates
+            .get_or_insert_with(|| tokio::sync::watch::Sender::new(()))
+            .subscribe()
+    }
+
+    pub(super) fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
+        epoch.is_some_and(|epoch| epoch != self.replay_epoch)
+            || (cursor != 0 && epoch.is_none())
+            || cursor > self.sequence
+            || cursor < self.evicted_through
+    }
+
+    pub(super) fn replay_after(&self, cursor: u64) -> impl Iterator<Item = &Value> {
+        self.replay
+            .iter()
+            .filter(move |event| event["seq"].as_u64().is_some_and(|seq| seq > cursor))
+    }
+}
+
+/// Profile-owned inbound requests share the native cursor and receipt.
+pub(crate) mod inbound {
+    //! One observer per request. Dropping it leaves execution with the owner.
+    use crate::run_projection::Run;
+    use crate::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use mercury_engine::Turn;
+    use tokio::sync::{Mutex, MutexGuard, watch};
+
+    pub(crate) type RequestLocks = Arc<[Mutex<()>; 32]>;
+
+    pub(crate) fn user_request(receipt: &Receipt) -> bool {
+        matches!(receipt.actor, Some(EffectActor::Operator { .. }))
+            && matches!(
+                receipt
+                    .input_id
+                    .as_deref()
+                    .and_then(|id| id.split_once(':')),
+                Some(("inbound" | "inbound-response" | "inbound-background", _))
+            )
+    }
+
+    #[derive(Clone)]
+    pub struct Caller {
+        pub(crate) access: Arc<auth::Access>,
+        locks: RequestLocks,
+    }
+
+    impl Caller {
+        pub(crate) fn new(access: auth::Access, locks: RequestLocks) -> Self {
+            Self {
+                access: Arc::new(access),
+                locks,
+            }
+        }
+
+        pub(crate) async fn lock(&self, key: Option<&str>) -> Option<MutexGuard<'_, ()>> {
+            let stripe = blake3::hash(key?.as_bytes()).as_bytes()[0] as usize;
+            Some(self.locks[stripe % self.locks.len()].lock().await)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        Chat,
+        Response,
+        Background,
+    }
+
+    impl Mode {
+        pub(crate) fn submission_id(self, suffix: &str) -> String {
+            let prefix = match self {
+                Self::Chat => "inbound",
+                Self::Response => "inbound-response",
+                Self::Background => "inbound-background",
+            };
+            format!("{prefix}:{suffix}")
+        }
+
+        pub(crate) fn check_retry(
+            self,
+            session: &LiveSession,
+            suffix: &str,
+        ) -> Result<(), Failure> {
+            let other: Vec<_> = [Self::Chat, Self::Response, Self::Background]
+                .into_iter()
+                .filter(|mode| *mode != self)
+                .map(|mode| mode.submission_id(suffix))
+                .collect();
+            if lock(&session.view)
+                .authority
+                .receipts
+                .iter()
+                .filter_map(|r| r.input_id.as_ref())
+                .any(|id| other.contains(id))
+            {
+                return Err(Failure::server(
+                    StatusCode::CONFLICT,
+                    "Idempotency-Key was reused with a different operation",
+                    "admission_conflict",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    pub struct Ticket {
+        shared: Arc<Shared>,
+        caller: Caller,
+        session: Arc<LiveSession>,
+        run: Run,
+        mode: Mode,
+        sequence: u64,
+        epoch: Option<String>,
+        changes: Option<watch::Receiver<()>>,
+        deadline: Instant,
+    }
+
+    pub(crate) fn unavailable() -> Failure {
+        Failure::server(
+            StatusCode::NOT_FOUND,
+            "Response not found",
+            "response_not_found",
+        )
+    }
+
+    // An ID locates a receipt, never authorizes it. Keep profile paths, upstream
+    // keys and prompts out of the identifier, including its decoded bytes.
+    fn locator(profile: &str, run: &Run) -> String {
+        let scope = blake3::hash(profile.as_bytes()).to_hex();
+        URL_SAFE_NO_PAD.encode(json!([scope.as_str(), run.session, run.admission]).to_string())
+    }
+
+    pub(crate) fn parse(profile: &str, id: &str) -> Result<Run, Failure> {
+        let bytes = id
+            .strip_prefix("resp_")
+            .filter(|s| s.len() <= 1024)
+            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+            .ok_or_else(unavailable)?;
+        let [_, session, admission]: [String; 3] =
+            serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let run = Run { session, admission };
+        if format!("resp_{}", locator(profile, &run)) != id {
+            return Err(unavailable());
+        }
+        Ok(run)
+    }
+
+    impl Ticket {
+        pub(crate) fn new(
+            shared: Arc<Shared>,
+            caller: Caller,
+            session: Arc<LiveSession>,
+            id: String,
+            admission: String,
+            mode: Mode,
+        ) -> Self {
+            Self {
+                shared,
+                caller,
+                session,
+                run: Run {
+                    session: id,
+                    admission,
+                },
+                mode,
+                sequence: 0,
+                epoch: None,
+                changes: None,
+                deadline: Instant::now() + TURN_TIMEOUT,
+            }
+        }
+
+        pub fn id(&self) -> String {
+            locator(&self.shared.profile_id, &self.run)
+        }
+
+        pub fn admission_id(&self) -> &str {
+            &self.run.admission
+        }
+
+        pub fn session_id(&self) -> &str {
+            &self.run.session
+        }
+
+        pub async fn cancel(&self) -> Result<(), Failure> {
+            if self.mode != Mode::Background {
+                return Err(Failure::invalid(
+                    "Only background responses can be cancelled",
+                    None,
+                ));
+            }
+            self.check_access()?;
+            self.run
+                .cancel(&self.shared, &self.caller.access)
+                .await
+                .map_err(|error| rpc_error(&error))?;
+            Ok(())
+        }
+
+        fn check_access(&self) -> Result<(), Failure> {
+            if self.caller.access.inactive() {
+                return Err(Failure::server(
+                    StatusCode::UNAUTHORIZED,
+                    "Run access ended",
+                    "invalid_api_key",
+                ));
+            }
+            if self.shared.shutdown.is_cancelled() {
+                return Err(Failure::server(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Gateway is shutting down",
+                    "gateway_shutting_down",
+                ));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(Failure::server(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "The agent turn exceeded the inbound time limit",
+                    "gateway_timeout",
+                ));
+            }
+            Ok(())
+        }
+
+        pub async fn next_snapshot(&mut self) -> Result<Value, Failure> {
+            if let Some(mut changes) = self.changes.take() {
+                // Also recheck a quiet queue after recovery or credential expiry.
+                tokio::select! {
+                    _ = changes.changed() => {},
+                    _ = self.shared.shutdown.cancelled() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                }
+            }
+            self.check_access()?;
+            let (mut snapshot, index) = self.read()?;
+            if snapshot["settled"] == true {
+                snapshot["usage"] = json!(turn_usage(self.session.dir.clone(), index).await);
+            }
+            Ok(snapshot)
+        }
+
+        pub async fn wait(&mut self) -> Result<Value, Failure> {
+            loop {
+                let state = self.next_snapshot().await?;
+                if state["settled"] == true {
+                    return Ok(state);
+                }
+            }
+        }
+
+        fn read(&mut self) -> Result<(Value, Option<usize>), Failure> {
+            let mut view = lock(&self.session.view);
+            // Subscribe before releasing the lock so no wakeup can land between
+            // observing an in-flight turn and waiting for its next event.
+            self.changes = Some(view.observe_run());
+            let receipt = view
+                .authority
+                .receipts
+                .iter()
+                .find(|r| r.id == self.run.admission)
+                .ok_or_else(unavailable)?;
+            let status = status(receipt);
+            let settled = !matches!(status, "queued" | "in_progress");
+            let gap = view.replay_requires_snapshot(self.sequence, self.epoch.as_deref());
+            let active = view.running && view.current_admission.as_deref() == Some(&receipt.id);
+            let (delta, ends) = if !gap && (active || (self.sequence != 0 && settled)) {
+                adapter_output(
+                    view.replay_after(self.sequence),
+                    &receipt.id,
+                    active && !settled,
+                )
+            } else {
+                (String::new(), Vec::new())
+            };
+            self.sequence = view.sequence;
+            self.epoch = Some(view.replay_epoch.clone());
+            let turn = receipt.turn_index.and_then(|i| view.history.turns.get(i));
+            let mut state = json!({
+                "model": receipt.model, "created": receipt.admitted_ns / 1_000_000_000,
+                "background": self.mode == Mode::Background, "status": status, "settled": settled,
+                "delta":delta, "segment_ends":ends, "gap":gap,
+            });
+            if settled {
+                state["text"] = json!(final_text(receipt, turn));
+                state["tools"] = json!(completed_tools(turn));
+            }
+            Ok((state, receipt.turn_index))
+        }
+    }
+
+    fn status(receipt: &Receipt) -> &'static str {
+        match receipt.status.as_str() {
+            "queued" => "queued",
+            "unknown" | "parked" => "failed",
+            "terminal" => match receipt.outcome.as_deref() {
+                Some("complete") => "completed",
+                Some("cancelled" | "interrupted") => "cancelled",
+                _ => "failed",
+            },
+            _ => "in_progress",
+        }
+    }
+
+    fn final_text<'a>(receipt: &'a Receipt, turn: Option<&'a Turn>) -> &'a str {
+        receipt
+            .result
+            .as_ref()
+            .and_then(|value| value["text"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                turn?.entries.iter().rev().find_map(|entry| match entry {
+                    Entry::Assistant { text, .. } if !text.is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn completed_tools(turn: Option<&Turn>) -> Vec<Value> {
+        turn.into_iter()
+            .flat_map(|turn| &turn.entries)
+            .filter_map(|entry| match entry {
+                Entry::Tool { name, approved, .. } => {
+                    Some(json!({"name":name,"approved":approved}))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // The receipt holds the final assistant segment, excluding pre-tool narration.
+    // Preserve every boundary as a UTF-8 byte offset within this batch. A slow
+    // observer can see several segments at once. Never forward the user's correction.
+    // At settlement only the receipt may supply new text.
+    fn adapter_output<'a>(
+        events: impl Iterator<Item = &'a Value>,
+        admission: &str,
+        active: bool,
+    ) -> (String, Vec<usize>) {
+        let mut delta = String::new();
+        let mut segment_ends = Vec::new();
+        for event in events.filter(|event| event["admission_id"] == admission) {
+            match event["type"].as_str() {
+                Some("message.interim" | "message.correction") => segment_ends.push(delta.len()),
+                Some("message.delta") if active => {
+                    if let Some(text) = event["payload"]["text"].as_str() {
+                        delta.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (delta, segment_ends)
+    }
+
+    #[derive(Debug)]
+    pub struct Failure {
+        pub status: StatusCode,
+        pub message: String,
+        pub code: String,
+    }
+    impl Failure {
+        pub(crate) fn server(status: StatusCode, message: impl Into<String>, code: &str) -> Self {
+            Self {
+                status,
+                message: message.into(),
+                code: code.into(),
+            }
+        }
+        pub(crate) fn invalid(message: impl Into<String>, _: Option<&str>) -> Self {
+            Self::server(StatusCode::BAD_REQUEST, message, "invalid_params")
+        }
+    }
+
+    const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
+    async fn turn_usage(dir: PathBuf, turn_index: Option<usize>) -> Option<Value> {
+        let records = tokio::task::spawn_blocking(move || mercury_engine::usage::read(&dir))
+            .await
+            .ok()?
+            .ok()?;
+        let turn = turn_index?;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut reported = false;
+        for record in records.iter().filter(|record| record.turn == turn) {
+            reported = true;
+            prompt_tokens = prompt_tokens.saturating_add(record.usage.prompt());
+            completion_tokens = completion_tokens.saturating_add(record.usage.output);
+        }
+        reported.then(|| {
+            json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            })
+        })
+    }
+
+    pub(crate) fn rpc_error(error: &RpcError) -> Failure {
+        let reason = error.data["reason"].as_str().unwrap_or("");
+        match reason {
+            "owner_draining" | "shutdown" => Failure::server(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gateway request failed",
+                reason,
+            ),
+            // Static message: session-open errors can embed library/IO detail.
+            "not_found" => Failure::server(
+                StatusCode::NOT_FOUND,
+                "Session not found",
+                "session_not_found",
+            ),
+            "invalid_params" => Failure::invalid("Gateway request failed", None),
+            "admission_conflict" => Failure::server(
+                StatusCode::CONFLICT,
+                "Submission identity was reused with a different payload",
+                "admission_conflict",
+            ),
+            _ => Failure::server(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The gateway could not run this request",
+                "internal_error",
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

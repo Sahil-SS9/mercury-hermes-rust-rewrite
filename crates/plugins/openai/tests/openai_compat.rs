@@ -13,6 +13,10 @@ use std::{
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
+#[path = "openai_compat/responses.rs"]
+mod responses;
+
+const SESSION_HEADER: &str = "x-hermes-session-id";
 const MODEL: &str = "openai-fixture-model";
 const REPLY: &str = "Fixture reply.";
 
@@ -50,6 +54,9 @@ impl Provider {
             ) -> Response {
                 requests.fetch_add(1, Ordering::Relaxed);
                 bodies.lock().unwrap().push(request.clone());
+                if let Some(reply) = responses::provider_reply(&request, release.clone()) {
+                    return reply;
+                }
                 while !release.load(Ordering::Relaxed) {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -258,7 +265,7 @@ async fn chat_completions_runs_one_unattended_turn_with_usage() {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let session_header = response
         .headers()
-        .get("x-hermes-session-id")
+        .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     assert!(session_header.is_some_and(|id| !id.is_empty()));
@@ -365,7 +372,7 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
             "model",
         ),
         (
-            json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"stream": 1, "messages": [{"role": "user", "content": "hi"}]}),
             reqwest::StatusCode::BAD_REQUEST,
             "stream",
         ),
@@ -412,7 +419,7 @@ async fn chat_completions_continues_the_session_named_by_header() {
             .bearer_auth(gateway.token())
             .json(&json!({"messages": [{"role": "user", "content": "continue please"}]}));
         if let Some(id) = session_id {
-            request = request.header("x-hermes-session-id", id);
+            request = request.header(SESSION_HEADER, id);
         }
         request
     };
@@ -422,7 +429,7 @@ async fn chat_completions_continues_the_session_named_by_header() {
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     let adapter_session = first
         .headers()
-        .get("x-hermes-session-id")
+        .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap()
         .to_owned();
@@ -435,7 +442,7 @@ async fn chat_completions_continues_the_session_named_by_header() {
     assert_eq!(
         continued
             .headers()
-            .get("x-hermes-session-id")
+            .get(SESSION_HEADER)
             .and_then(|value| value.to_str().ok()),
         Some(adapter_session.as_str())
     );
@@ -489,7 +496,7 @@ async fn transcript_seen_by_provider(
     let response = client
         .post(format!("{}/v1/chat/completions", gateway.http_url()))
         .bearer_auth(gateway.token())
-        .header("x-hermes-session-id", session_id)
+        .header(SESSION_HEADER, session_id)
         .json(&json!({"messages": [{"role": "user", "content": "ping for transcript"}]}))
         .send()
         .await
@@ -525,7 +532,7 @@ async fn idempotency_key_retry_after_completion_replays_without_duplicating_hist
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     let session_id = first
         .headers()
-        .get("x-hermes-session-id")
+        .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap()
         .to_owned();
@@ -602,7 +609,7 @@ async fn idempotency_key_retry_during_generation_waits_without_duplicating_histo
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     let session_id = first
         .headers()
-        .get("x-hermes-session-id")
+        .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap()
         .to_owned();
@@ -643,7 +650,7 @@ async fn idempotency_key_changed_history_fails_without_mutating_the_transcript()
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     let session_id = first
         .headers()
-        .get("x-hermes-session-id")
+        .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap()
         .to_owned();
@@ -708,6 +715,9 @@ async fn default_profile_has_no_inbound_adapter() {
     for request in [
         client.get(format!("{}/v1/models", gateway.http_url())),
         client.post(format!("{}/v1/chat/completions", gateway.http_url())),
+        client.post(format!("{}/v1/responses", gateway.http_url())),
+        client.get(format!("{}/v1/responses/resp_missing", gateway.http_url())),
+        client.post(format!("{}/v1/responses/resp_missing/cancel", gateway.http_url())),
     ] {
         assert_eq!(
             request
@@ -748,7 +758,7 @@ async fn continued_chat_uses_saved_model_after_profile_switch() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let sid = first.headers()["x-hermes-session-id"]
+    let sid = first.headers()[SESSION_HEADER]
         .to_str()
         .unwrap()
         .to_owned();
@@ -773,7 +783,7 @@ async fn continued_chat_uses_saved_model_after_profile_switch() {
         client
             .post(format!("{}/v1/chat/completions", gateway.http_url()))
             .bearer_auth(gateway.token())
-            .header("x-hermes-session-id", &sid)
+            .header(SESSION_HEADER, &sid)
             .json(&json!({"model":model,"messages":[{"role":"user","content":"next"}]}))
     };
     let before = provider.requests.load(Ordering::Relaxed);
@@ -836,7 +846,7 @@ async fn keyed_retries_restore_saved_model_before_validation() {
             .unwrap()
             .error_for_status()
             .unwrap();
-        let sid = first.headers()["x-hermes-session-id"]
+        let sid = first.headers()[SESSION_HEADER]
             .to_str()
             .unwrap()
             .to_owned();
@@ -857,7 +867,7 @@ async fn keyed_retries_restore_saved_model_before_validation() {
             .unwrap()
             .error_for_status()
             .unwrap();
-        assert_eq!(retry.headers()["x-hermes-session-id"], sid);
+        assert_eq!(retry.headers()[SESSION_HEADER], sid);
         let result: Value = retry.json().await.unwrap();
         assert_eq!(result["model"], MODEL);
         assert_eq!(saved_chat(&dir), original);
@@ -914,7 +924,7 @@ async fn native_api_label_cannot_establish_inbound_ownership() {
     let header = http()
         .post(format!("{}/v1/chat/completions", gateway.http_url()))
         .bearer_auth(gateway.token())
-        .header("x-hermes-session-id", &sid)
+        .header(SESSION_HEADER, &sid)
         .json(&json!({"messages":[{"role":"user","content":"example"}]}));
     for request in [header, keyed_request(&gateway, "native", None, "example")] {
         assert_eq!(
@@ -958,7 +968,7 @@ async fn discovery_reports_adapter_capabilities_for_namespaced_models() {
         assert_eq!(
             model["mercury_capabilities"],
             json!({
-                "chat_completions":true, "responses":false, "streaming":false,
+                "chat_completions":true, "responses":true, "streaming":true,
                 "client_tools":false, "response_formats":["text"]
             })
         );
