@@ -366,8 +366,8 @@ impl State {
             let vault = EndpointStore::open(&dir)?;
             state.endpoints = vault.list()?;
             if let Some(profile) = restore_endpoint(&vault, &state.endpoints, config, endpoint)? {
+                state.endpoint_name = endpoint_display_name(&profile).to_owned();
                 state.selected_endpoint = Some(profile.id);
-                state.endpoint_name = profile.name;
             }
             let options = dir.join("model-options.json");
             match std::fs::read(&options) {
@@ -1241,7 +1241,7 @@ impl Mercury {
                             .endpoints
                             .iter()
                             .find(|entry| entry.id == id)
-                            .map(|entry| entry.name.clone())
+                            .map(|entry| endpoint_display_name(entry).to_owned())
                             .unwrap_or_default();
                         self.models.invalidate();
                         self.models.restore_catalog(&self.config);
@@ -1453,7 +1453,8 @@ impl Mercury {
         self.config.validate().map_err(|e| e.to_string())?;
         if !self.is_portal() {
             let name = if self.models.endpoint_name.trim().is_empty() {
-                tr("Custom endpoint")
+                builtin_api_key_provider(self.config.kind, &self.config.base_url)
+                    .unwrap_or_else(|| tr("Custom endpoint"))
             } else {
                 &self.models.endpoint_name
             };
@@ -1907,12 +1908,43 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     }
     content.into()
 }
+pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Option<&'static str> {
+    if kind == ProviderKind::OpenCodeGo {
+        return Some("OpenCode Go");
+    }
+    if kind.is_commandcode() {
+        return Some("Command Code");
+    }
+    if !kind.is_auto() {
+        return None;
+    }
+    match url::Url::parse(base_url.trim()).ok()?.host_str()? {
+        "openrouter.ai" => Some("OpenRouter"),
+        "api.openai.com" => Some("OpenAI"),
+        "api.anthropic.com" => Some("Anthropic"),
+        "generativelanguage.googleapis.com" => Some("Google AI Studio"),
+        _ => None,
+    }
+}
+fn is_generic_custom_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed == tr("Custom endpoint")
+}
+pub(super) fn endpoint_display_name(endpoint: &EndpointProfile) -> &str {
+    if is_generic_custom_name(&endpoint.name)
+        && let Some(vendor) = builtin_api_key_provider(endpoint.kind, &endpoint.base_url)
+    {
+        vendor
+    } else {
+        &endpoint.name
+    }
+}
 pub(super) fn endpoint_row<'a>(app: &'a Mercury, endpoint: &'a EndpointProfile) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     row![
         button(
             column![
-                text(&endpoint.name).size(13),
+                text(endpoint_display_name(endpoint)).size(13),
                 text(&endpoint.base_url).size(11).color(p.muted)
             ]
             .spacing(4)
@@ -1969,30 +2001,17 @@ pub(super) fn selected_endpoint_profile(app: &Mercury) -> Option<&EndpointProfil
     app.models.endpoints.iter().find(|endpoint| endpoint.id == selected)
 }
 pub(super) fn provider_label(app: &Mercury) -> &str {
-    app.models
-        .endpoints
-        .iter()
-        .find(|endpoint| app.models.selected_endpoint.as_deref() == Some(&endpoint.id))
-        .map(|endpoint| endpoint.name.as_str())
-        .unwrap_or(if app.config.kind == ProviderKind::CliProxyApi {
-            "CLIProxyAPI"
-        } else if app.config.kind == ProviderKind::OpenCodeGo {
-            "OpenCode Go"
-        } else if app.config.kind.is_commandcode() {
-            "Command Code"
-        } else if app.is_portal() {
-            "Nous Portal"
-        } else if app.config.base_url.contains("openrouter.ai") {
-            "OpenRouter"
-        } else if app.config.base_url.contains("api.openai.com") {
-            "OpenAI"
-        } else if app.config.base_url.contains("api.anthropic.com") {
-            "Anthropic"
-        } else if app.config.base_url.contains("generativelanguage.googleapis.com") {
-            "Google AI Studio"
-        } else {
-            tr("Custom endpoint")
-        })
+    if let Some(endpoint) = selected_endpoint_profile(app) {
+        return endpoint_display_name(endpoint);
+    }
+    if app.config.kind == ProviderKind::CliProxyApi {
+        "CLIProxyAPI"
+    } else if app.is_portal() {
+        "Nous Portal"
+    } else {
+        builtin_api_key_provider(app.config.kind, &app.config.base_url)
+            .unwrap_or_else(|| tr("Custom endpoint"))
+    }
 }
 fn model_button<'a>(
     app: &Mercury,
@@ -2602,6 +2621,59 @@ mod tests {
             app.models.endpoints = vec![endpoint_profile("saved", "Team gateway", ProviderKind::Auto)];
             app.models.selected_endpoint = Some("saved".into());
             assert_eq!(provider_label(&app), "Team gateway");
+        });
+    }
+
+    #[test]
+    fn builtin_provider_detection_upgrades_stale_custom_endpoint_names() {
+        assert_eq!(builtin_api_key_provider(ProviderKind::OpenCodeGo, OPENCODE_GO), Some("OpenCode Go"));
+        assert_eq!(builtin_api_key_provider(ProviderKind::CommandCode, mercury_engine::COMMANDCODE), Some("Command Code"));
+        assert_eq!(builtin_api_key_provider(ProviderKind::CliProxyApi, CLIPROXYAPI), None);
+        assert_eq!(
+            builtin_api_key_provider(ProviderKind::Auto, "https://generativelanguage.googleapis.com/v1beta/openai/"),
+            Some("Google AI Studio")
+        );
+        assert_eq!(
+            builtin_api_key_provider(ProviderKind::Auto, "https://evil.example/generativelanguage.googleapis.com"),
+            None
+        );
+
+        let mut legacy = endpoint_profile("g1", "Custom endpoint", ProviderKind::Auto);
+        legacy.base_url = mercury_engine::GOOGLE_AI_STUDIO.into();
+        assert_eq!(endpoint_display_name(&legacy), "Google AI Studio");
+        legacy.name = "  ".into();
+        assert_eq!(endpoint_display_name(&legacy), "Google AI Studio");
+        legacy.name = "Work Gemini".into();
+        assert_eq!(endpoint_display_name(&legacy), "Work Gemini");
+
+        let mut custom = endpoint_profile("c1", "Custom endpoint", ProviderKind::Auto);
+        custom.base_url = "https://example.test/v1".into();
+        assert_eq!(endpoint_display_name(&custom), "Custom endpoint");
+    }
+
+    #[test]
+    fn google_ai_studio_preset_upgrades_legacy_saved_custom_endpoint_name() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(&dir.path().join("providers")).unwrap();
+            let config = Config {
+                kind: ProviderKind::Auto,
+                base_url: mercury_engine::GOOGLE_AI_STUDIO.into(),
+                model: "models/gemini-2.5-pro".into(),
+                api_key: "sk-gemini-test".into(),
+                ..Default::default()
+            };
+            let saved = vault.save(None, "Custom endpoint", &config).unwrap();
+
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints = vault.list().unwrap();
+            app.models.vault = Some(vault);
+
+            let _ = app.update(Message::Models(Action::Preset(Preset::GoogleAiStudio)));
+            assert_eq!(app.models.selected_endpoint.as_deref(), Some(saved.id.as_str()));
+            assert_eq!(app.models.endpoint_name, "Google AI Studio");
+            assert_eq!(provider_label(&app), "Google AI Studio");
         });
     }
 
