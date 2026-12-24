@@ -579,6 +579,7 @@ fn file_items(root: &Path, digests: &mut BTreeMap<String, String>) -> Result<Vec
             });
         }
     }
+    mark_skill_conflicts(&mut items);
     items.extend(routine_items(&root.join("cron/jobs.json"))?);
     for (name, reason) in [
         ("cache", "Cached downloads are fetched again when needed"),
@@ -604,6 +605,35 @@ fn relative(root: &Path, path: &Path) -> String {
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+// Managed skills share a flat namespace, even when the source groups them
+// into categories. Decide for the whole preview before offering any review.
+fn mark_skill_conflicts(items: &mut [PreviewItem]) {
+    let mut destinations: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.kind == PreviewKind::Skill && item.disposition != Disposition::Skip {
+            let name = managed_skill_name(&item.label);
+            destinations.entry(name.to_owned()).or_default().push(index);
+        }
+    }
+    for (name, indices) in destinations {
+        if indices.len() < 2 {
+            continue;
+        }
+        for index in indices {
+            let item = &mut items[index];
+            item.disposition = Disposition::Skip;
+            item.destination = None;
+            item.reason = format!(
+                "Several enabled folders would create the managed skill {name}. Rename or disable the other copies at the source and preview again."
+            );
+        }
+    }
+}
+
+pub(super) fn managed_skill_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The stock profile accepts a list, a name or a stringified list under

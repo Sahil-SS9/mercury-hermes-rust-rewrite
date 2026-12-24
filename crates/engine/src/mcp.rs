@@ -484,6 +484,49 @@ impl Mcp {
     pub(crate) fn matches_spec(&self, name: &str, spec: &Value) -> bool {
         self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
     }
+
+    /// Only named local tools from an admitted installation can use a
+    /// profile grant. A connector or client cannot opt in by copying a name.
+    pub(crate) fn approved_local_tool(
+        &self,
+        profile: &Path,
+        settings: &crate::settings::ProfileSettings,
+        name: &str,
+    ) -> bool {
+        let admission = match &self.transport {
+            Transport::Stdio { .. } => self.admission.as_ref(),
+            Transport::Plugin { worker, context: Some(_) } => worker.tool_admission(),
+            _ => None,
+        };
+        let Some(admission) = admission else { return false };
+        settings.approval_mode == "smart"
+            && self.tools.get(name).is_some_and(|tool| tool.get(utilities::METHOD).is_none())
+            && self.current(profile, settings)
+            && self.check_admission().is_ok()
+            && admission.approves_tool(profile, name)
+    }
+
+    /// Refresh can run plugin code and outlive a change to the local policy.
+    /// Recheck the exact tool, including any standing approval, after it returns.
+    pub(crate) async fn ready_to_dispatch(
+        &mut self,
+        profile: &Path,
+        current: &crate::settings::ProfileSettings,
+        name: &str,
+        spec: &Value,
+        used_policy: bool,
+    ) -> bool {
+        if !self.current(profile, current) || !self.matches_spec(name, spec)
+            || self.refresh_tools().await.is_err()
+        {
+            return false;
+        }
+        let Ok(settings) = crate::settings::ProfileSettings::load(profile) else { return false };
+        self.current(profile, &settings)
+            && self.matches_spec(name, spec)
+            && (!used_policy || self.approved_local_tool(profile, &settings, name))
+    }
+
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
 

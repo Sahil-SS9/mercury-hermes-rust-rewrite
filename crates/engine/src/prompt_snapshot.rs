@@ -150,6 +150,37 @@ mod tests {
     }
 
     #[test]
+    fn context_followups_require_a_checked_package_or_confirmed_delivery() {
+        use crate::native_memory::{ContextHandoff, MemoryTool, request_tools};
+
+        let mut saved = snapshot();
+        let other = spec("memory_read", "An unrelated plugin");
+        add_tools(&mut saved, "plugin", [other.clone()]);
+        let initial = MemoryTool::context_tools(false);
+        let exact = MemoryTool::context_tools(true);
+        add_tools(&mut saved, "native-memory", exact.iter().copied().map(MemoryTool::spec));
+        let pinned = saved.tools.clone();
+        let first = [other.clone(), MemoryTool::Context.spec()];
+        assert_eq!(&*request_tools(&saved, None, None), &[other]);
+        assert_eq!(&*request_tools(&saved, Some(&initial), None), &first);
+
+        let handoff = ContextHandoff {
+            operation: "checked".into(),
+            tools: exact.clone(),
+        };
+        assert_eq!(*request_tools(&saved, Some(&initial), Some(&handoff)), pinned);
+        assert_eq!(&*request_tools(&saved, Some(&initial), None), &first);
+        let received = request_tools(&saved, Some(&exact), None);
+        assert!(matches!(received, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(*received, pinned);
+        assert_eq!(saved.tools, pinned);
+
+        let mut direct = snapshot();
+        add_tools(&mut direct, "native-memory", MemoryTool::catalog(false).into_iter().map(MemoryTool::spec));
+        assert_eq!(*request_tools(&direct, None, None), direct.tools);
+    }
+
+    #[test]
     fn opting_out_hides_only_the_pinned_notes_definition_for_this_turn() {
         let mut saved = snapshot();
         let memory = spec("memory", "Save notes");

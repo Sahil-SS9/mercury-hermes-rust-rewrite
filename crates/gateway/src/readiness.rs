@@ -2,6 +2,7 @@
 use crate::Shared;
 use serde::Serialize;
 use std::{
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -59,15 +60,46 @@ struct Observation {
     platforms: crate::status_report::payload::Platforms,
     reasons: Vec<Reason>,
 }
+// Track each affected chat until its outcome is durably settled. The status
+// surface only receives a fixed set of reasons, never the private keys.
+struct FailedWrites {
+    reason: Reason,
+    chats: HashSet<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Readiness {
     observation: Mutex<Observation>,
     recovery: Mutex<Vec<Reason>>,
+    unsaved: Mutex<BTreeMap<&'static str, FailedWrites>>,
     local_running: Arc<AtomicBool>,
 }
 impl Readiness {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn unsaved_reply(&self, chat: &str, cause: crate::storage_notice::Cause) {
+        let mut failed = crate::lock(&self.unsaved);
+        let writes = failed.entry(cause.code()).or_insert_with(|| FailedWrites {
+            reason: Reason::new(
+                "storage",
+                cause.code(),
+                &format!(
+                    "A reply could not be saved. {} Check the affected chat's pending work before retrying.",
+                    cause.action()
+                ),
+            ),
+            chats: HashSet::new(),
+        });
+        writes.chats.insert(chat.to_owned());
+    }
+
+    pub(super) fn settled_reply(&self, chat: &str) {
+        crate::lock(&self.unsaved).retain(|_, writes| {
+            writes.chats.remove(chat);
+            !writes.chats.is_empty()
+        });
     }
 
     pub(super) fn record_degradation(&self, component: &str, code: &str, message: &str) {
@@ -202,6 +234,7 @@ impl Readiness {
         let observation = self.observation.lock().unwrap_or_else(|p| p.into_inner());
         let mut reasons = observation.reasons.clone();
         reasons.extend(crate::lock(&self.recovery).iter().cloned());
+        reasons.extend(crate::lock(&self.unsaved).values().map(|row| row.reason.clone()));
         match observation.sampled {
             None => reasons.push(Reason::new(
                 "readiness",
@@ -306,6 +339,35 @@ mod tests {
         assert_eq!(reasons.len(), 2);
         assert_eq!(reasons[0].code, "credentials");
         assert_eq!(reasons[1].code, "gap");
+    }
+
+    #[test]
+    fn write_failures_are_private_and_grouped_until_each_chat_is_settled() {
+        use crate::storage_notice::Cause;
+        let readiness = Readiness::new();
+        crate::lock(&readiness.observation).sampled = Some(Instant::now());
+        for chat in ["private-a", "private-b", "private-a"] {
+            readiness.unsaved_reply(chat, Cause::DiskFull);
+        }
+        readiness.unsaved_reply("private-c", Cause::Locked);
+        let status = readiness.snapshot(false);
+        assert_eq!(status.state, State::Degraded);
+        assert_eq!(status.reasons.len(), 2);
+        assert_eq!(status.reasons[0].code, "disk_full");
+        assert!(status.reasons[0].message.contains(Cause::DiskFull.action()));
+        assert_eq!(status.reasons[1].code, "storage_locked");
+        assert!(!serde_json::to_string(&status).unwrap().contains("private-"));
+        assert_eq!(readiness.snapshot(true).state, State::Draining);
+
+        readiness.settled_reply("unrelated");
+        readiness.settled_reply("private-a");
+        assert_eq!(readiness.snapshot(false).reasons.len(), 2);
+        readiness.settled_reply("private-c");
+        let remaining = readiness.snapshot(false);
+        assert_eq!(remaining.reasons.len(), 1);
+        assert_eq!(remaining.reasons[0].code, "disk_full");
+        readiness.settled_reply("private-b");
+        assert_eq!(readiness.snapshot(false).state, State::Ready);
     }
 
     #[test]

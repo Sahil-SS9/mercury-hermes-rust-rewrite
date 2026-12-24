@@ -107,6 +107,7 @@ async fn plugins_manage_lists_toggles_and_refuses_nonowners() {
     assert_eq!(listed["plugins"][0]["key"], "example");
     assert_eq!(listed["plugins"][0]["version"], "1.0.0");
     assert_eq!(listed["plugins"][0]["status"], "enabled");
+    assert_eq!(listed["plugins"][0]["catalog_default"], false);
 
     let toggled = call("plugins.manage", json!({"action":"toggle","key":"example","enable":false})).await.unwrap();
     assert_eq!(toggled["ok"], true);

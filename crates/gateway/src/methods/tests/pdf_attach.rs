@@ -76,6 +76,13 @@ fn plugin(
 async fn pdf_gateway(
     plugin: Option<DocumentPlugin>,
 ) -> (tempfile::TempDir, RunningGateway, String, Peer) {
+    pdf_gateway_at(plugin, "http://127.0.0.1:1/v1".into()).await
+}
+
+async fn pdf_gateway_at(
+    plugin: Option<DocumentPlugin>,
+    base_url: String,
+) -> (tempfile::TempDir, RunningGateway, String, Peer) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("agent-settings.json"),
@@ -85,7 +92,7 @@ async fn pdf_gateway(
     let mut config = GatewayConfig::new(
         dir.path(),
         Config {
-            base_url: "http://127.0.0.1:1/v1".into(),
+            base_url,
             model: "fixture".into(),
             api_key: String::new(),
             ..Default::default()
@@ -108,6 +115,94 @@ async fn pdf_gateway(
         .await
         .unwrap();
     (dir, gateway, sid, local)
+}
+
+#[tokio::test]
+async fn the_model_sees_only_the_requested_pdf_page_as_png() {
+    use axum::{Router, routing::post};
+    let captured = Arc::new(std::sync::Mutex::new(Value::Null));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(super::btw::btw_model))
+        .with_state(captured.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // Use a complete PNG for the provider request. The staging tests below
+    // only need a header to exercise dimension and size checks.
+    const PAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let renderer = plugin(renderer_available, |_, dir, first, last, _| {
+        assert_eq!((first, last), (2, 2));
+        let path = dir.join("page-2.png");
+        fs::write(&path, STANDARD.decode(PAGE).unwrap()).unwrap();
+        Ok(vec![RenderedPage { page: 2, path }])
+    });
+    let (_dir, gateway, sid, local) = pdf_gateway_at(Some(renderer), url).await;
+    let call = async |method: &str, params: Value| {
+        gateway
+            .shared
+            .dispatch(method, &params, &local)
+            .await
+            .unwrap()
+    };
+    let encoded = STANDARD.encode(b"%PDF-1.4 private source document");
+    let result = call(
+        "pdf.attach",
+        json!({
+            "session_id":sid, "data":encoded, "filename":"fixture.pdf", "first_page":2,"last_page":2
+        }),
+    )
+    .await;
+    assert_eq!(result["pages_attached"], 1);
+    let page = &result["pages"][0];
+    assert_eq!(page["page"], 2);
+    let path = page["path"].as_str().unwrap();
+    assert_eq!(fs::read(path).unwrap(), STANDARD.decode(PAGE).unwrap());
+    let admitted = call(
+        "prompt.submit",
+        json!({
+            "session_id":sid, "submission_id":"page-question", "text":"What is on this page?",
+            "attachments":[{"path":path, "mime":"image/png"}]
+        }),
+    )
+    .await;
+    let receipt = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let receipt = call(
+                "prompt.receipt",
+                json!({"session_id":sid,"admission_id":admitted["admission_id"]}),
+            )
+            .await;
+            if receipt["status"] == "terminal" {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt["outcome"], "complete", "{receipt}");
+    let request = lock(&captured).clone();
+    let user = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    let parts = user["content"].as_array().unwrap();
+    let images: Vec<_> = parts
+        .iter()
+        .filter(|p| p["type"] == "image_url")
+        .map(|p| p["image_url"]["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(images, [format!("data:image/png;base64,{PAGE}")]);
+    assert!(user.to_string().contains("What is on this page?"));
+    assert!(!request.to_string().contains(&encoded));
+    assert!(!request.to_string().contains(path));
+    gateway.shutdown().await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

@@ -63,6 +63,10 @@ mercury-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
 
 Status reports private readiness and any storage, configuration, disk or messaging conditions that need attention. The profile's `/health` reports `ready`, `draining` or `degraded`. A ready profile returns HTTP 200. Draining and degraded profiles return HTTP 503.
 
+When a streamed reply fails to commit, the affected owner reports `degraded` even if the profile database is still readable. The private status groups unsaved replies by storage cause. It omits chat identifiers, prompts, reply text and database errors. Other chats can keep running. Inspect pending work in the affected chat before retrying because a tool may already have run.
+
+The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
+
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
 ### Chat and administration from a terminal
@@ -146,6 +150,21 @@ Use `active` for the current provider or supply a saved endpoint ID. Redirect on
 To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --profile research settings credentials disconnect active`. This calls `model.disconnect` for that profile. Revoke the key at the provider separately if needed.
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
+
+### Import local session history
+
+Use the [local importer](src/owner/cli/import_sessions.rs) to copy all conversations from a selected history file. Both launchers run it without starting a gateway or contacting a model.
+
+```sh
+mercury-gateway import-sessions --all "/path/to/state.db" --data-dir "/path/to/mercury-profile" --json
+mercury gateway import-sessions --all "/path/to/state.db" --project PROJECT_ID
+```
+
+Omit `--data-dir` to use the current local profile. New copies go into the specified existing project or into chats without a workspace. The command leaves existing copies and the active chat alone. See the [snapshot and conversion limits](../library/README.md#manual-hermes-import).
+
+Keep the source and its SQLite sidecars (`-wal`, `-shm`, `-journal`) separate from the destination profile’s `mercury.db`, its sidecars and its setup lock (`.setup`). The importer checks file identities before opening the destination, including hard links and other aliases. This protects committed conversations that exist only in the source WAL. A separate file such as `mercury.db-wal.backup` is safe to select. If a destination folder does not exist yet, give its direct path without `..`.
+
+With `--json` a completed batch prints `imported`, `already_imported`, `failed`, `first_failure` and `warnings`. Any failed conversation makes the command exit nonzero after printing the report. Fix the source or destination problem and repeat the command to retry. An unreadable database fails before the batch begins.
 
 ### Install and update a profile distribution
 
@@ -853,7 +872,7 @@ Successful reads of a managed skill through either `skill_view` or `skill_manage
 
 Profile imports stage enabled guides for review in the destination profile. Desktop labels the proposal **Profile import**. The private `skill.review.get` response and the approved managed skill identify the origin as `profile_import`. Approval records the destination's copy. Later edits and reviewed rollbacks preserve that origin. Older records keep their recorded attribution.
 
-The preview identifies disabled guides that stay at the source. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
+The preview identifies disabled guides that stay at the source. The last folder name becomes the managed skill name. When two or more enabled folders would create the same name, the preview skips every conflicting folder. Rename or disable the other copies in the source profile, then preview again. A linked file or folder inside a guide blocks staging of that guide so the operator can replace it with ordinary files before review. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
@@ -883,7 +902,7 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
 
-Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. When polling, Mercury holds that sender’s pending downloads in the topic until it processes a `/stop` from the same batch, even if a membership check takes longer than the album collection window. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
 
 ### Tools and approvals
 
@@ -1004,6 +1023,8 @@ The gateway commits the turn and its pending capture together. Archive records t
 Set `memory_persistent_agent` to `true` in the trusted profile's `agent-settings.json` to enroll its registered General REL as a dedicated agent REL. The registration and owner ID survive profile rename, restart and model changes. A cloned profile receives a fresh registration and REL. New chats write their Archive and experience to that primary REL. Chats in a workspace also see its authorized project knowledge through a REL dependency. Use a new chat after enrolling an existing profile with historical project-routed chats.
 
 `memory_shared_phylactery` accepts the absolute path to an authorized shared PHY. Each profile independently registers the owner and uses ordinary grants under operation-scoped file leases. For persistent agents, `memory_shared_project_rels` maps the profile's workspace IDs to absolute paths of read-only shared project RELs. Context and ordinary recall keep each project's owner-qualified evidence. Without a workspace selection, recall uses the agent's primary REL and its active PHY.
+
+Changing the provider or a native sharing grant through Mercury advances the profile's memory revision. Both managed and legacy profiles use the same settings snapshot to select project owners and record the mounted revision. An outstanding recall or Ego request rechecks the saved settings before returning context. If the owner or revision changed, start a new request after the gateway reloads the profile. Choosing the previous provider or restoring a grant does not resume the old request.
 
 Enable **Reliquary Ego** in the persistent memory settings for a Reliquary profile. The profile gateway mounts that profile's active PHY with write authority and holds the Ego worker with the native memory mount. General and Embedding support automatic summary updates. Identity review and Pin controls also work when a summary route is unavailable.
 

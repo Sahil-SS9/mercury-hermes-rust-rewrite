@@ -51,9 +51,13 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
                             .map(|row| row["reference"].clone())
                             .collect::<Vec<_>>();
                         if schema == "memory_context_step" {
-                            json!({"action": if refs.is_empty() {"search_memories"} else {"declare"},
-                                "query":if refs.is_empty() {json!("quasar")} else {Value::Null},
-                                "reference":null,"time_basis":null,"memories":refs})
+                            let lookups = if refs.is_empty() {
+                                vec![json!({"tool":"search_memories","value":"quasar","time_basis":null})]
+                            } else {
+                                Vec::new()
+                            };
+                            json!({"action":if refs.is_empty() {"look_up"} else {"declare"},
+                                "lookups":lookups,"memories":refs,"gaps":[],"check_current":false})
                         } else {
                             let text = if input["question"] == "drop unsafe evidence" {
                                 KEY

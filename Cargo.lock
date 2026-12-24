@@ -5833,6 +5833,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "same-file",
  "scrypt",
  "serde",
  "serde_json",

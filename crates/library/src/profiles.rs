@@ -4,6 +4,7 @@
 //! they are listed, but renamed and deleted from the Bots page.
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
+use mercury_engine::db::LIVE_DATABASE_FILES;
 use mercury_engine::profile_home::{DELETE_RECORD_PREFIX, is_named_home, lock_named_registries, lock_registry};
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
@@ -44,17 +45,10 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
 
-const LIVE_DATABASE_FILES: [&str; 5] = [
-    mercury_engine::db::FILE,
-    "mercury.db-wal",
-    "mercury.db-shm",
-    "mercury.db-journal",
-    "mercury.db.setup",
-];
-
 fn omit_profile_archive_member(member: &Path) -> bool {
-    // Managed enrollment is installation-local, as is the top-level migration store.
+    // Managed enrollment and pending desktop actions belong to this installation.
     member == Path::new("plugin-data/reliquary-storage.json")
+        || archive::desktop_entry(member)
         || (member.parent() == Some(Path::new("")) && member.file_name().is_some_and(|leaf| {
             // Leave out exact installed names even if an optional companion appeared
             // after capturing the protected identities. Do not fold user filenames.
@@ -507,13 +501,7 @@ impl Library {
         // An export keeps workspace links such as npm's executable links. Followed, one could reach
         // outside the profile, so they are left out; npm recreates them.
         drop_links(&unpacked)?;
-        for entry in fs::read_dir(&unpacked)? {
-            let entry = entry?;
-            if is_migration_store(&entry.file_name()) {
-                if entry.file_type()?.is_dir() { fs::remove_dir_all(entry.path())?; }
-                else { fs::remove_file(entry.path())?; }
-            }
-        }
+        archive::remove_device_state(&unpacked, true)?;
         separate_hard_links(&unpacked)?;
         ensure!(only_folders_and_files(&unpacked)?, "The archive holds links, which a profile archive never does");
         // Invalidate old writers for this profile and every nested home.

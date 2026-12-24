@@ -430,9 +430,8 @@ fn interrupted_attachment_copy_never_publishes_an_incomplete_chat() {
             None => fs::remove_file(&diagram).unwrap(),
             Some(bytes) => fs::write(&diagram, bytes).unwrap(),
         }
-        let result = library.import_upstream_with_attachments(
-            &source, "root", None, Some(&preview.attachment_digests), false,
-        );
+        let mode = ImportMode::Profile { attachments: &preview.attachment_digests, remap_existing: false };
+        let result = library.copy_upstream(&source, "root", None, mode);
         let error = result.expect_err("a reviewed file must survive the copy");
         assert!(format!("{error:#}").contains("diagram.png"));
         assert!(library.sessions(None).unwrap().is_empty());

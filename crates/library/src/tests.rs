@@ -188,6 +188,40 @@ fn concurrent_catalog_writers_do_not_lose_sessions() {
 }
 
 #[test]
+fn batch_import_keeps_selection_and_retries_only_missing_conversations() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.db");
+    let db = synthetic_database(&path);
+    add_session(&db, "root", "First", None, Some("compression"), None);
+    add_session(&db, "tip", "First", Some("root"), None, None);
+    add_session(&db, "other", "Other", None, None, None);
+    add_message(&db, "root", "user", "Before compression", 1.0);
+    add_message(&db, "tip", "assistant", "After compression", 2.0);
+    add_message(&db, "other", "user", "Second prompt", 3.0);
+    drop(db);
+    let original = fs::read(&path).unwrap();
+    let history = UpstreamHistory::open(&path).unwrap();
+    let library = Library::open(temp.path().join("target")).unwrap();
+    let project = library.add_project(temp.path()).unwrap();
+    let current = library.create_session(None, None).unwrap();
+    let batch = library.import_upstream_batch(&history, ["tip", "missing", "other"], Some(&project.id));
+    assert_eq!((batch.imported, batch.already_imported, batch.failed), (2, 0, 1));
+    assert!(batch.first_failure.unwrap().contains("missing"));
+    assert!(!batch.warnings.is_empty());
+    assert_eq!(library.active_session().unwrap().unwrap().id, current.id);
+    assert!(library.selected_project().unwrap().is_none());
+    let copies = library.sessions(Some(&project.id)).unwrap();
+    assert_eq!(copies.len(), 2);
+    library.rename_session(&copies[0].id, "Keep my edits").unwrap();
+    let retry = library.import_upstream_batch(&history, ["root", "other"], None);
+    assert_eq!((retry.imported, retry.already_imported, retry.failed), (0, 2, 0));
+    assert!(retry.warnings.is_empty() && retry.first_failure.is_none());
+    assert_eq!(library.session(&copies[0].id).unwrap().title, "Keep my edits");
+    assert_eq!(library.sessions(Some(&project.id)).unwrap().len(), 2);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn import_preserves_source_and_raw_content_and_resumes_native_copy() {
     let temporary = tempfile::tempdir().unwrap();
     let source_path = temporary.path().join("source.db");
@@ -459,6 +493,26 @@ fn older_optional_columns_and_literal_content_remain_compatible() {
     assert_eq!(native.history().turns[0].prompt, literal);
     assert_eq!(native.history().turns[0].status, Status::Complete);
     assert_eq!(report.imported_messages, 2);
+}
+
+#[test]
+fn source_protection_tracks_only_present_sqlite_companions_after_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("stock.history.db");
+    drop(synthetic_database(&path));
+    let source = UpstreamHistory::open(&path).unwrap();
+    assert_eq!(source.source_files().unwrap(), [path.clone()]);
+
+    // A writer may create a companion after the picker took its snapshot.
+    let companions = ["-wal", "-shm", "-journal"]
+        .map(|suffix| root.join(format!("stock.history.db{suffix}")));
+    for file in &companions {
+        std::fs::write(file, b"fixture").unwrap();
+    }
+    let mut expected = vec![path];
+    expected.extend(companions);
+    assert_eq!(source.source_files().unwrap(), expected);
 }
 
 #[test]

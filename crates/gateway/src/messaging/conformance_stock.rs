@@ -1215,3 +1215,249 @@ async fn a_card_whose_command_was_not_delivered_whole_can_only_be_denied() {
     driver.sent().await.finish(confirmed("reply"));
     gateway.shutdown().await.unwrap();
 }
+
+// Seed the same durable boundary as a process exit after dispatch, before
+// the platform acknowledgement. Avoid starting hundreds of model turns.
+fn interrupted_backlog(ingress: &Ingress) {
+    let connection = ingress.connection_name();
+    ingress.store.write(|tx| {
+        for index in 0..203 {
+            let owner = if index == 100 { "other-account" } else { connection };
+            let room = Room {
+                chat: format!("chat-{index}"),
+                thread: Some(format!("topic-{index}")),
+                kind: RoomKind::Direct,
+            };
+            let route = store::Route::new(owner, room.clone(), None)?;
+            routes::insert_route(tx, &route)?;
+            let intent = DeliveryIntent {
+                id: format!("outbox-{index}"),
+                room: room.clone(),
+                reply_anchor: None,
+                edit_target: None,
+                body: DeliveryBody::Reply(Message::text("durable output")),
+            };
+            store::enqueue(tx, &route, None, &intent)?;
+            let part = DeliveryPart {
+                room, body: intent.body, edit_target: None, effect: Effect::default(),
+            };
+            assert!(store::install_plan(tx, owner, &intent.id, &[part])?);
+            tx.execute(
+                "UPDATE messaging_parts SET stage='sending',generation='disconnected',attempt=3 WHERE delivery=?1",
+                [&intent.id],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[tokio::test]
+async fn reconciliation_walks_past_a_full_page_without_skipping_when_earlier_receipts_settle() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "backlog", true);
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(policy())])
+        .await;
+    let original = driver.ready().await;
+    gateway.shutdown().await.unwrap();
+    interrupted_backlog(&original);
+
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(policy())])
+        .await;
+    let ingress = driver.ready().await;
+    let first = ingress.uncertain_page(None).await.unwrap();
+    assert_eq!(first.attempts.len(), 200);
+    assert_eq!(
+        first.attempts,
+        ingress.uncertain_deliveries().await.unwrap()
+    );
+    assert_eq!(first.attempts[0].delivery_id, "outbox-0");
+    assert_eq!(first.attempts[199].delivery_id, "outbox-200");
+    assert!(
+        !first
+            .attempts
+            .iter()
+            .any(|row| row.delivery_id == "outbox-100")
+    );
+    let cursor = first.next.unwrap();
+
+    for index in [0, 199] {
+        let item = first.attempts[index].clone();
+        assert_eq!(item.attempt, 3);
+        assert_eq!(item.part, 0);
+        assert!(
+            ingress
+                .reconcile_delivery(item, confirmed(&format!("proof-{index}")))
+                .await
+                .unwrap()
+        );
+    }
+    let last = ingress.uncertain_page(Some(cursor.clone())).await.unwrap();
+    assert!(last.next.is_none());
+    assert_eq!(last.attempts.len(), 2);
+    for (item, index) in last.attempts.iter().zip([201, 202]) {
+        assert_eq!(item.delivery_id, format!("outbox-{index}"));
+        assert_eq!(item.room.chat, format!("chat-{index}"));
+        assert_eq!(item.room.thread, Some(format!("topic-{index}")));
+    }
+    let current = ingress.uncertain_page(None).await.unwrap();
+    assert_eq!(current.attempts.len(), 200);
+    assert!(
+        current.next.is_none(),
+        "an exact page has no extra continuation"
+    );
+    let mut wrong = last.attempts[0].clone();
+    wrong.room.thread = None;
+    assert!(
+        !ingress
+            .reconcile_delivery(wrong, confirmed("wrong-topic"))
+            .await
+            .unwrap()
+    );
+    gateway.shutdown().await.unwrap();
+
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(policy())])
+        .await;
+    let resumed = driver.ready().await;
+    assert_eq!(
+        ingress.uncertain_page(None).await.unwrap_err(),
+        GatewayError::StaleConnection
+    );
+    assert_eq!(
+        resumed.uncertain_page(Some(cursor)).await.unwrap_err(),
+        GatewayError::StaleConnection
+    );
+    assert_eq!(
+        resumed.uncertain_deliveries().await.unwrap(),
+        current.attempts
+    );
+    let settled = first.attempts[0].clone();
+    assert!(
+        !resumed
+            .store
+            .record(
+                resumed.connection_name(),
+                Some("disconnected"),
+                &settled.delivery_id,
+                (settled.part, settled.attempt),
+                DeliveryResult::Rejected,
+                false
+            )
+            .unwrap()
+    );
+    assert!(
+        !resumed
+            .reconcile_delivery(settled, confirmed("repeat"))
+            .await
+            .unwrap()
+    );
+    assert!(driver.sent.try_recv().is_err());
+    assert!(model.requests().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn polling_and_push_recover_the_same_topic_and_outbox_after_disconnect() {
+    for shape in [Transport::Poll, Transport::Push] {
+        let root = TempDir::new().unwrap();
+        let model = Model::new().await;
+        let driver = Driver::new(shape, "shared-contract", true);
+        let gateway = model
+            .gateway(root.path(), vec![driver.config(policy())])
+            .await;
+        let original = driver.ready().await;
+        let mut event = dm("stable-upstream", "dm", "hello");
+        event.room.thread = Some("private-topic".into());
+        let room = event.room.clone();
+        let mut denied = dm("denied", "dm", "private");
+        denied.sender.id = "not-enrolled".into();
+        let rejected = driver.push(denied).await;
+        assert_eq!(rejected.disposition, Disposition::Forbidden);
+        assert!(rejected.route.is_none());
+        let checkpoint = matches!(shape, Transport::Poll).then(|| advance(None, "committed"));
+        let result = driver.frame(vec![event.clone()], checkpoint).await.unwrap();
+        let accepted = &result.receipts[0];
+        assert_eq!(accepted.disposition, Disposition::Accepted);
+        let sent = driver.sent().await;
+        assert_eq!(sent.attempt.payload.room, room);
+        assert_eq!(
+            sent.attempt.reply_anchor.as_deref(),
+            Some("stable-upstream")
+        );
+        let id = sent.attempt.delivery_id.clone();
+        drop(sent);
+        let before = status(&gateway, |s| {
+            delivery(s, &id, 0).is_some_and(|p| p["part_state"] == "uncertain")
+        })
+        .await;
+        let session = &input(&before, "stable-upstream").unwrap()["session"];
+        assert!(session.is_string());
+        gateway.shutdown().await.unwrap();
+
+        // Leave the plugin off for one owner lifetime. The outbox must not
+        // discard ambiguity or send when no account has been verified.
+        let offline = model.gateway(root.path(), Vec::new()).await;
+        assert!(driver.sent.try_recv().is_err());
+        assert_eq!(
+            original.uncertain_deliveries().await.unwrap_err(),
+            GatewayError::StaleConnection
+        );
+        offline.shutdown().await.unwrap();
+
+        let gateway = model
+            .gateway(root.path(), vec![driver.config(policy())])
+            .await;
+        let resumed = driver.ready().await;
+        assert_eq!(resumed.connection_name(), original.connection_name());
+        let checkpoint = resumed.checkpoint("inbox".into()).await.unwrap();
+        assert_eq!(
+            checkpoint.as_deref(),
+            matches!(shape, Transport::Poll).then_some("committed")
+        );
+        let duplicate = driver.push(event.clone()).await;
+        assert!(duplicate.repeated);
+        assert_eq!(duplicate.route, accepted.route);
+        event.room.thread = Some("other-topic".into());
+        assert_eq!(driver.push(event).await.disposition, Disposition::Conflict);
+        let [attempt]: [UncertainDelivery; 1] = resumed
+            .uncertain_deliveries()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(attempt.room, room);
+        assert_eq!(attempt.delivery_id, id);
+        assert_eq!(
+            resumed
+                .reconcile_delivery(attempt.clone(), DeliveryResult::Uncertain)
+                .await
+                .unwrap_err(),
+            GatewayError::Invalid
+        );
+        assert!(
+            resumed
+                .reconcile_delivery(attempt.clone(), confirmed("accepted-on-platform"))
+                .await
+                .unwrap()
+        );
+        let settled = status(&gateway, |s| {
+            delivery(s, &id, 0).is_some_and(|p| p["part_state"] == "sent")
+        })
+        .await;
+        assert_eq!(
+            input(&settled, "stable-upstream").unwrap()["session"],
+            *session
+        );
+        assert_eq!(
+            input(&settled, "stable-upstream").unwrap()["conflict"],
+            true
+        );
+        assert!(resumed.uncertain_deliveries().await.unwrap().is_empty());
+        assert!(driver.sent.try_recv().is_err());
+        assert_eq!(model.requests().len(), 1);
+        gateway.shutdown().await.unwrap();
+    }
+}

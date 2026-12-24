@@ -330,7 +330,7 @@ impl ProfileSettings {
                 fields.insert(key.clone(),value.clone());
             }
             let mut next:Self=serde_json::from_value(current)?;
-            if next.memory_provider != previous.memory_provider {
+            if next.memory_scope_changed(previous) {
                 next.advance_memory_provider_revision()?;
             }
             Ok(next)
@@ -378,7 +378,7 @@ impl ProfileSettings {
                 }
             }
             let mut next:Self=serde_json::from_value(current)?;
-            if next.memory_provider != previous.memory_provider {
+            if next.memory_scope_changed(previous) {
                 next.advance_memory_provider_revision()?;
             }
             let serialized_next=serde_json::to_value(&next)?;
@@ -445,6 +445,15 @@ impl ProfileSettings {
     ) -> Result<Self> {
         let write = profile.lock_for_write()?;
         Self::update_locked(write.root, |settings| modify(write.root, settings))
+    }
+
+    // Regranting the same owner path must not revive an outstanding read.
+    // An unrelated provider has no dependency on these native grants.
+    fn memory_scope_changed(&self, previous: &Self) -> bool {
+        self.memory_provider != previous.memory_provider
+            || matches!(self.memory_provider, MemoryProvider::Auto | MemoryProvider::Reliquary)
+                && (self.memory_shared_project_rels != previous.memory_shared_project_rels
+                    || self.memory_shared_phylactery != previous.memory_shared_phylactery)
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
@@ -903,6 +912,30 @@ mod memory_provider_tests {
         assert!(!settings.connect_profile_mcp());
         settings.external_memory_connector = false;
         assert!(settings.connect_profile_mcp());
+    }
+
+    #[test]
+    fn native_grant_changes_advance_once_and_leave_other_providers_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let update = |patch: serde_json::Value| {
+            ProfileSettings::update(root, patch.as_object().unwrap()).unwrap().memory_provider_revision
+        };
+        let grant = |name| {
+            ProfileSettings::update_dotted(root, "memory_shared_project_rels.site", json!(name))
+                .unwrap().memory_provider_revision
+        };
+        assert_eq!(grant("a.rel"), 1);
+        assert_eq!(grant("a.rel"), 1);
+        assert_eq!(grant("b.rel"), 2);
+        assert_eq!(update(json!({"memory_shared_project_rels":{}})), 3);
+        assert_eq!(update(json!({"memory_shared_phylactery":"private.phy"})), 4);
+        assert_eq!(update(json!({"memory_provider":"reliquary","memory_shared_phylactery":null})), 5);
+        assert_eq!(grant("a.rel"), 6);
+        assert_eq!(update(json!({"memory_provider":"external"})), 7);
+        assert_eq!(grant("unrelated.rel"), 7);
+        assert_eq!(update(json!({"memory_shared_phylactery":"other.phy"})), 7);
+        assert_eq!(ProfileSettings::load(root).unwrap().memory_provider_revision, 7);
     }
 
     #[test]

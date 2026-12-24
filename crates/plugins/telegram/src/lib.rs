@@ -52,7 +52,7 @@ struct Connection {
     settings: Settings,
     patterns: RegexSet,
     verification: Arc<Mutex<Value>>,
-    intake: AsyncMutex<()>,
+    intake: AsyncMutex<updates::PendingStops>,
     predecessor_lease: OnceLock<Arc<File>>,
 }
 
@@ -130,7 +130,7 @@ impl AdapterFactory for Factory {
                 settings: self.settings.clone(),
                 patterns: self.patterns.clone(),
                 verification: self.verification.clone(),
-                intake: AsyncMutex::new(()),
+                intake: AsyncMutex::default(),
                 predecessor_lease: OnceLock::new(),
             }));
             Ok(VerifiedAdapter {

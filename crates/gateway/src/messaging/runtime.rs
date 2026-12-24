@@ -613,49 +613,6 @@ impl Ingress {
         })).await
     }
 
-    /// List attempts from this authenticated account that need platform evidence.
-    pub async fn uncertain_deliveries(&self) -> Result<Vec<UncertainDelivery>, GatewayError> {
-        let scope = self.clone();
-        blocking(move || {
-            scope.checked(true, |_| {
-                db(scope.store.uncertain_deliveries(&scope.connection))
-            })
-        })
-        .await
-    }
-
-    /// Resolve an exact uncertain attempt using positive platform evidence.
-    /// A retryable result must prove that the platform did not accept the attempt.
-    pub async fn reconcile_delivery(
-        &self,
-        delivery: UncertainDelivery,
-        evidence: DeliveryResult,
-    ) -> Result<bool, GatewayError> {
-        match &evidence {
-            DeliveryResult::Confirmed { receipt, .. } if valid_id(receipt) => {}
-            DeliveryResult::EffectConfirmed(receipt) if valid_id(&receipt.id) => {}
-            DeliveryResult::Retryable { .. } => {}
-            _ => return Err(GatewayError::Invalid),
-        }
-        let scope = self.clone();
-        let changed = blocking(move || {
-            scope.checked(true, |_| {
-                db(scope.store.reconcile(
-                    &scope.connection,
-                    scope.installation(),
-                    &delivery,
-                    evidence,
-                    scope.capabilities().effects.durable_presentation,
-                ))
-            })
-        })
-        .await?;
-        if changed {
-            self.notify();
-        }
-        Ok(changed)
-    }
-
     pub fn report_gap(&self) -> Result<(), GatewayError> {
         let mut state = lock(&self.slot.state);
         if state.generation.as_deref() != Some(&self.generation) || !state.accepting {
