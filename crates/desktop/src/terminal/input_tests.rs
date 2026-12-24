@@ -28,6 +28,88 @@ fn connected_pane() -> (TerminalPane, async_channel::Receiver<Command>) {
     (pane, input)
 }
 
+// Run the real clipboard task against a fake clipboard, then delay delivery of
+// its output. No window system, clipboard or shell is required.
+fn clipboard_result(pane: &mut TerminalPane, text: Option<&str>) -> Action {
+    use iced::futures::{StreamExt, executor::block_on};
+    use iced_runtime::{Action as Effect, clipboard};
+    let mut stream = iced_runtime::task::into_stream(pane.update(Action::Paste)).unwrap();
+    let Some(Effect::Clipboard(clipboard::Action::Read { channel, .. })) = block_on(stream.next())
+    else {
+        panic!("expected a clipboard read");
+    };
+    channel.send(text.map(str::to_owned)).unwrap();
+    let Some(Effect::Output(action)) = block_on(stream.next()) else {
+        panic!("missing clipboard callback");
+    };
+    action
+}
+
+#[test]
+fn a_delayed_paste_cannot_move_to_a_different_tab_or_workspace() {
+    let (mut pane, first) = connected_pane();
+    let (mut other, second) = connected_pane();
+    pane.tabs.insert(2, other.tabs.remove(&1).unwrap());
+    let pending = clipboard_result(&mut pane, Some("private input"));
+    let _ = pane.update(Action::Select(2));
+    assert_eq!(pane.current, Some(2));
+    let _ = pane.update(pending);
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+
+    let pending = clipboard_result(&mut pane, Some("old workspace"));
+    let (mut replacement, fresh) = connected_pane();
+    // A new pane can reuse a tab number and connection generation.
+    let _ = pane.update(Action::Select(1));
+    let first_pending = clipboard_result(&mut pane, Some("same number"));
+    let _ = replacement.update(first_pending);
+    assert!(fresh.try_recv().is_err());
+    pane.clear_context();
+    let _ = replacement.update(pending);
+    assert!(fresh.try_recv().is_err());
+}
+
+#[test]
+fn a_delayed_paste_cannot_move_to_a_new_connection_in_the_same_tab() {
+    let (mut pane, first) = connected_pane();
+    let pending = clipboard_result(&mut pane, Some("old connection"));
+    let (commands, fresh) = async_channel::bounded(1);
+    let tab = pane.current_mut().unwrap();
+    tab.generation += 1;
+    let old = tab.commands.replace(commands).unwrap();
+    let _ = pane.update(pending);
+    assert!(first.try_recv().is_err());
+    assert!(fresh.try_recv().is_err());
+    drop(old);
+    let empty = clipboard_result(&mut pane, None);
+    let _ = pane.update(empty);
+    assert!(fresh.try_recv().is_err());
+    let closing = clipboard_result(&mut pane, Some("closing"));
+    pane.current_mut().unwrap().closing = true;
+    let _ = pane.update(closing);
+    assert!(fresh.try_recv().is_err());
+    assert!(
+        pane.error.is_none(),
+        "a dropped paste should not show a reattach error"
+    );
+    assert!(iced_runtime::task::into_stream(pane.update(Action::Paste)).is_none());
+    pane.current_mut().unwrap().closing = false;
+    pane.current_mut().unwrap().commands = None;
+    assert!(iced_runtime::task::into_stream(pane.update(Action::Paste)).is_none());
+    assert!(iced_runtime::task::into_stream(TerminalPane::new().update(Action::Paste)).is_none());
+}
+
+#[test]
+fn a_pending_paste_does_not_keep_a_detached_terminal_alive() {
+    let (mut pane, receiver) = connected_pane();
+    let pending = clipboard_result(&mut pane, Some("private clipboard"));
+    pane.current_mut().unwrap().commands = None;
+    assert!(receiver.is_closed());
+    let _ = pane.update(pending);
+    assert!(pane.error.is_none());
+    assert!(receiver.try_recv().is_err());
+}
+
 #[test]
 fn moving_the_cursor_without_a_selection_keeps_the_requested_position() {
     let (mut pane, _input) = connected_pane();
@@ -273,7 +355,8 @@ fn focused_keyboard_and_clipboard_bindings_keep_their_terminal_behavior() {
         if bracketed {
             pane.current_mut().unwrap().parser.process(b"\x1b[?2004h");
         }
-        let _ = pane.update(Action::Pasted(Some("first\nsecond".into())));
+        let action = clipboard_result(&mut pane, Some("first\nsecond"));
+        let _ = pane.update(action);
         let expected = if bracketed {
             "\x1b[200~first\nsecond\x1b[201~"
         } else {
