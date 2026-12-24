@@ -139,7 +139,15 @@ fn an_approximate_patch_explains_literal_retry() {
         assert!(error.contains("exact") && error.contains("old_text"), "{error}");
         assert!(patch(&mut store, "today", "today")["error"].as_str().unwrap().contains("no-op"));
         assert_eq!(fs::read(dir.path().join("MEMORY.md")).unwrap(), before);
-        assert_eq!(patch(&mut store, "tea\n  time", "coffee")["success"], true);
+        let applied = patch(&mut store, "tea\n  time", "coffee");
+        assert_eq!(applied["success"], true);
+        if batch {
+            assert_eq!(applied["patched_entries"]["1"], "Use tea\n  time today");
+            assert_eq!(applied["patched_entries_after"]["1"], "Use coffee today");
+        } else {
+            assert_eq!(applied["patched_entry_before"], "Use tea\n  time today");
+            assert_eq!(applied["patched_entry_after"], "Use coffee today");
+        }
         assert_eq!(store.entries("memory").unwrap(), vec!["Use coffee today"]);
     }
 }
