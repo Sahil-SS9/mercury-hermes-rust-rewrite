@@ -42,6 +42,15 @@ impl Rates {
             && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
     }
 
+    /// Price per million tokens is numerically equal to microdollars per token.
+    pub(crate) fn cost(&self, usage: Usage) -> u64 {
+        (usage.input as f64 * self.input
+            + usage.output as f64 * self.output
+            + usage.cache_read as f64 * self.cache_read
+            + usage.cache_write as f64 * self.write_5m)
+            .ceil() as u64
+    }
+
     fn write(&self, tier: Tier) -> Option<f64> {
         match tier {
             Tier::FiveMinutes => Some(self.write_5m),
