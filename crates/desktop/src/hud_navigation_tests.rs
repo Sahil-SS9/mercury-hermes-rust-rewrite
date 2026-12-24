@@ -4,7 +4,7 @@ use iced::futures::{StreamExt, stream::SelectAll};
 use iced_runtime::{Action, window::Action as WindowAction};
 use std::time::Duration;
 
-fn key(character: &str, modifiers: keyboard::Modifiers) -> Message {
+fn key(window: iced::window::Id, character: &str, modifiers: keyboard::Modifiers) -> Message {
     let key = keyboard::Key::Character(character.into());
     Message::GlobalKey(
         keyboard::Event::KeyPressed {
@@ -19,6 +19,7 @@ fn key(character: &str, modifiers: keyboard::Modifiers) -> Message {
             repeat: false,
         },
         iced::event::Status::Captured,
+        window,
     )
 }
 
@@ -95,7 +96,7 @@ async fn keyboard_shortcuts_from_hud_restore_the_main_window() {
     let (mut app, boot) = Mercury::new();
     drop(boot);
     let (main, hud) = floating_chat(&mut app);
-    let task = app.update(key("/", keyboard::Modifiers::COMMAND));
+    let task = app.update(key(hud, "/", keyboard::Modifiers::COMMAND));
     settings_are_visible(&mut app, task, main, hud, settings::View::Shortcuts).await;
 }
 
@@ -115,7 +116,7 @@ async fn palette_settings_from_hud_restore_the_requested_page() {
         (commands::Command::About, settings::View::About),
     ] {
         let (main, hud) = floating_chat(&mut app);
-        let _ = app.update(key("k", keyboard::Modifiers::COMMAND));
+        let _ = app.update(key(hud, "k", keyboard::Modifiers::COMMAND));
         assert!(app.commands.is_open());
         let task = app.update(Message::Commands(commands::Message::Choose(command)));
         assert!(!app.commands.is_open());
@@ -130,6 +131,7 @@ fn the_composer_model_picker_stays_in_hud() {
         drop(boot);
         let (_, hud) = floating_chat(&mut app);
         let _ = app.update(key(
+            hud,
             "m",
             keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
         ));
@@ -154,6 +156,39 @@ fn the_model_picker_batches_background_text_until_dismissed() {
         app.voice.conversation = false;
         let _ = app.update_synced(Message::Models(models::Action::Close));
         assert_eq!(*app.stream_mode.borrow(), Mode::Visible);
+    });
+}
+
+#[test]
+fn hud_close_chord_leaves_the_floating_chat() {
+    interaction_tests::isolated_ui_test(|| {
+        let (mut app, boot) = Mercury::new();
+        drop(boot);
+        let (_, hud) = floating_chat(&mut app);
+        let _ = app.update(key(hud, "w", keyboard::Modifiers::COMMAND));
+        assert!(!app.hud.on && app.hud.window.is_none(), "⌘W in the HUD leaves HUD mode");
+        assert_eq!(app.screen, Screen::Chat);
+    });
+}
+
+#[test]
+fn a_close_chord_landing_as_focus_arrives_is_swallowed() {
+    interaction_tests::isolated_ui_test(|| {
+        let (mut app, boot) = Mercury::new();
+        drop(boot);
+        app.onboarding.open = false;
+        let first = app.library.as_ref().unwrap().create_session(None, Some("First")).unwrap();
+        let second = app.library.as_ref().unwrap().create_session(None, Some("Second")).unwrap();
+        let _ = app.update(Message::SelectChat(first.id.clone()));
+        let _ = app.update(Message::SelectChat(second.id.clone()));
+        let main = app.webview.window.unwrap();
+        let open = app.tabs.entries.len();
+        let _ = app.update(Message::WindowFocus(main));
+        let _ = app.update(key(main, "w", keyboard::Modifiers::COMMAND));
+        assert_eq!(app.tabs.entries.len(), open, "a chord right after focus belongs to the previous app");
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let _ = app.update(key(main, "w", keyboard::Modifiers::COMMAND));
+        assert_eq!(app.tabs.entries.len(), open - 1, "past the grace the chord closes the current tab");
     });
 }
 

@@ -836,10 +836,10 @@ mod tests {
                 location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
                 text: None, repeat: false,
             };
-            let _ = app.dispatch_keyboard(enter.clone(), iced::event::Status::Captured);
+            let _ = app.dispatch_keyboard(enter.clone(), iced::event::Status::Captured, iced::window::Id::unique());
             assert!(app.commands.is_open(), "an IME may own Enter");
             // Dropping the task keeps the native picker closed in this fixture.
-            let _ = app.dispatch_keyboard(enter, iced::event::Status::Ignored);
+            let _ = app.dispatch_keyboard(enter, iced::event::Status::Ignored, iced::window::Id::unique());
             assert!(!app.commands.is_open());
             assert!(app.draft_files.picking(&chat.id, app.run_id));
             assert!(!app.palette_context().can_attach);
