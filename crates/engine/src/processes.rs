@@ -11,8 +11,12 @@ mod group;
 #[path = "processes/group.windows.rs"]
 mod group;
 pub use controls::{ProcessCompletion, ProcessControls};
+mod oom;
+pub(crate) use oom::first_to_end;
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+pub(crate) mod oom_tests;
 mod pty;
 mod receipt;
 use pty::Input;
@@ -665,13 +669,14 @@ impl Registry {
             } else {
                 format!("rewind:{}:{turn}:{call}", self.rewind_epoch)
             };
-            let args = vec![
+            let args = [
                 shell.to_string_lossy().into_owned(),
                 "--noprofile".into(),
                 "--norc".into(),
                 "-c".into(),
                 a.command,
             ];
+            let args = first_to_end(args.into());
             let mut pending = pty::PendingLaunch::new(core, core.agent_launch_id(conversation, &key)?)?;
             let id = core
                 .launch_agent_pty_for_turn(conversation, &key, &cwd, &args, (!a.persist_on_release).then_some(turn))
@@ -689,8 +694,10 @@ impl Registry {
         } else {
             Some(tempfile::NamedTempFile::new()?)
         };
-        let mut command = CommandWrap::with_new(&shell, |cmd| {
-            cmd.env_clear()
+        let argv = first_to_end(vec![shell.into_os_string()]);
+        let mut command = CommandWrap::with_new(&argv[0], |cmd| {
+            cmd.args(&argv[1..])
+                .env_clear()
                 .envs(&self.env)
                 .current_dir(&cwd)
                 .stdin(if a.background {
