@@ -320,7 +320,14 @@ fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
         }
         app.accounts.starting = None;
         let messages = click_label(super::super::view(&app), tr("Remove"));
-        assert_eq!(messages.len(), 1);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::Account(Action::ForgetSaved(_))]
+            ),
+            "Remove must dispatch a single saved sign-in removal"
+        );
+        app.accounts.error = Some("prior error".into());
         for message in messages {
             let _ = app.update(message);
         }

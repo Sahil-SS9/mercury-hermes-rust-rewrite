@@ -927,6 +927,49 @@ pub(super) mod tests {
         assert_eq!(std::fs::read_to_string(&store.path).unwrap(), "unreadable");
     }
 
+    #[test]
+    fn forgetting_an_unavailable_sign_in_updates_the_active_profile() {
+        const FIXTURE: &str = "MERCURY_FORGET_SAVED_FIXTURE";
+        let id = "xai-oauth";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let store = temp_store(std::path::Path::new(&root));
+            assert!(
+                Store::live().unwrap().path == store.path,
+                "expected the isolated account profile"
+            );
+            let (status, saved) = saved_status(&store, id, None);
+            assert!(!status.logged_in);
+            let saved = saved.expect("the expired sign-in should be removable");
+            assert!(saved.forget().is_ok(), "removing the saved sign-in failed");
+            return;
+        }
+
+        // The public action resolves the active profile from process-wide settings.
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        store
+            .save("minimax-oauth", json!({"access_token": "fixture-other"}))
+            .unwrap();
+        let remaining = store.read().unwrap();
+        let expired = json!({"access_token": "fixture-expired", "expires_at": 0});
+        store.save(id, expired).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(FIXTURE, dir.path())
+            .env("MERCURY_DATA_DIR", dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the removal test did not pass in its isolated profile"
+        );
+        assert!(
+            store.read().unwrap() == remaining,
+            "forget must remove only the selected saved sign-in"
+        );
+    }
+
     #[tokio::test]
     async fn a_waiting_request_cannot_borrow_the_replacement_login() {
         let dir = tempfile::tempdir().unwrap();
