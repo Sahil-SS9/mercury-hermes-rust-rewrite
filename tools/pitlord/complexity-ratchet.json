@@ -166,7 +166,6 @@
     "crates/library/src/import/memory.rs#copy_reviewed": 28,
     "crates/library/src/import/preview.rs#read_projects": 27,
     "crates/library/src/lib.rs#open_ready_named": 26,
-    "crates/library/src/profiles.rs#stage_import": 28,
     "crates/library/src/profiles/backup_archive.rs#append_members": 28,
     "crates/library/src/webhooks.rs#verify_request": 27,
     "crates/native-speech/src/decoder.rs#cached_hidden_states_match_full_prefix_and_reset": 29,

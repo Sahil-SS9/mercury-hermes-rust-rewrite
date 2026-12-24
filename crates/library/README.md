@@ -71,6 +71,8 @@ A named-profile archive stores file modification times to whole seconds, includi
 
 A named-profile archive records which private workspace belongs to each session. Importing the profile in a different data directory restores those paths into the imported copy, even when the original is still present. A working directory selected outside that session keeps its saved path. Archives created before this ownership record use the existing path recovery rules.
 
+Pending desktop links, the handoff lock and desktop recovery records stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
+
 Earlier versions kept a `conversation.json` per chat, `library.json` and `cron/jobs.json`. A chat
 moves when its owner next opens it, the catalog when the library opens, and routines at their next
 change. Each is written, read back where it is a chat, and only then is its file renamed to
