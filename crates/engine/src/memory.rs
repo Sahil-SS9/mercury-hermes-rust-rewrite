@@ -411,18 +411,9 @@ impl MemoryStore {
                 }
                 continue;
             }
-            let location = if !pin {
-                operation.matched_entry.as_ref().and_then(|entry| working.iter().position(|current| current == entry)).ok_or_else(|| Failure::new(format!("{pos}: Entry changed since it was staged, so this write was not applied. Recreate the change against the current entry.")))?
-            } else {
-                locate(&working, &operation.old_text, operation.action.name()).map_err(
-                    |mut failure| {
-                        if !single {
-                            failure.batch(&pos, self.usage(target, before));
-                        }
-                        failure
-                    },
-                )?
-            };
+            let location = self.operation_location(
+                target, before, &working, operation, &pos, pin, single,
+            )?;
             let previous = working[location].clone();
             if pin {
                 operation.matched_entry = Some(previous.clone());
@@ -431,26 +422,7 @@ impl MemoryStore {
                 removed.insert((index + 1).to_string(), json!(previous));
                 working.remove(location);
             } else {
-                let count = previous
-                    .char_indices()
-                    .filter(|(offset, _)| previous[*offset..].starts_with(&operation.old_text))
-                    .count();
-                if count > 1 {
-                    return Err(Failure::new(format!(
-                        "'{}' appears {count} times in the matched entry, and patch edits one span. Include more surrounding text so old_text occurs once.",
-                        operation.old_text
-                    )));
-                }
-                let updated = previous.replacen(&operation.old_text, &operation.content, 1);
-                if updated == previous {
-                    return Err(Failure::new(format!(
-                        "Patch is a no-op: '{}' -> '{}' leaves the entry unchanged.",
-                        operation.old_text, operation.content
-                    )));
-                }
-                if let Some(error) = scan::first_error(&updated) {
-                    return Err(Failure::new(error));
-                }
+                let updated = patch_entry(&previous, &operation.old_text, &operation.content)?;
                 patched.insert((index + 1).to_string(), json!(previous));
                 after.insert((index + 1).to_string(), json!(updated));
                 working[location] = updated;
@@ -478,30 +450,40 @@ impl MemoryStore {
             }
             return Err(failure);
         }
-        let mut extra = Map::new();
-        if single {
-            if let Some(value) = removed.values().next() {
-                extra.insert("removed_entry".into(), value.clone());
-            }
-            if let Some(value) = patched.values().next() {
-                extra.insert("patched_entry_before".into(), value.clone());
-            }
-            if let Some(value) = after.values().next() {
-                extra.insert("patched_entry_after".into(), value.clone());
-            }
-        } else {
-            if !removed.is_empty() {
-                extra.insert("removed_entries".into(), json!(removed));
-            }
-            if !patched.is_empty() {
-                extra.insert("patched_entries".into(), json!(patched));
-                extra.insert("patched_entries_after".into(), json!(after));
-            }
-        }
+        let extra = plan_extra(single, &removed, &patched, &after);
         Ok(Plan {
             entries: working,
             extra,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn operation_location(
+        &self,
+        target: Target,
+        before: &[String],
+        working: &[String],
+        operation: &Operation,
+        pos: &str,
+        pin: bool,
+        single: bool,
+    ) -> std::result::Result<usize, Failure> {
+        if !pin {
+            operation
+                .matched_entry
+                .as_ref()
+                .and_then(|entry| working.iter().position(|current| current == entry))
+                .ok_or_else(|| Failure::new(format!("{pos}: Entry changed since it was staged, so this write was not applied. Recreate the change against the current entry.")))
+        } else {
+            locate(working, &operation.old_text, operation.action.name()).map_err(
+                |mut failure| {
+                    if !single {
+                        failure.batch(pos, self.usage(target, before));
+                    }
+                    failure
+                },
+            )
+        }
     }
 
     fn enabled(&self, target: Target) -> bool {
@@ -873,6 +855,61 @@ fn locate(entries: &[String], old: &str, verb: &str) -> std::result::Result<usiz
         );
     }
     Err(failure)
+}
+
+fn plan_extra(single: bool, removed: &Map<String, Value>, patched: &Map<String, Value>, after: &Map<String, Value>) -> Map<String, Value> {
+    let mut extra = Map::new();
+    if single {
+        if let Some(value) = removed.values().next() {
+            extra.insert("removed_entry".into(), value.clone());
+        }
+        if let Some(value) = patched.values().next() {
+            extra.insert("patched_entry_before".into(), value.clone());
+        }
+        if let Some(value) = after.values().next() {
+            extra.insert("patched_entry_after".into(), value.clone());
+        }
+    } else {
+        if !removed.is_empty() {
+            extra.insert("removed_entries".into(), json!(removed));
+        }
+        if !patched.is_empty() {
+            extra.insert("patched_entries".into(), json!(patched));
+            extra.insert("patched_entries_after".into(), json!(after));
+        }
+    }
+    extra
+}
+
+fn patch_entry(
+    previous: &str,
+    old_text: &str,
+    content: &str,
+) -> std::result::Result<String, Failure> {
+    let count = previous
+        .char_indices()
+        .filter(|(offset, _)| previous[*offset..].starts_with(old_text))
+        .count();
+    if count > 1 {
+        return Err(Failure::new(format!(
+            "'{old_text}' appears {count} times in the matched entry, and patch edits one span. Include more surrounding text so old_text occurs once."
+        )));
+    }
+    if count == 0 {
+        return Err(Failure::new(
+            "No exact match for old_text in the selected entry. Copy the exact span from the current entry, including spaces, line breaks and punctuation, then retry.".to_owned()
+        ));
+    }
+    let updated = previous.replacen(old_text, content, 1);
+    if updated == previous {
+        return Err(Failure::new(format!(
+            "Patch is a no-op: '{old_text}' -> '{content}' leaves the entry unchanged."
+        )));
+    }
+    if let Some(error) = scan::first_error(&updated) {
+        return Err(Failure::new(error));
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
