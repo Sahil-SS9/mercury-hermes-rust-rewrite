@@ -14,6 +14,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod focus_order;
 mod project_folder;
 mod imports;
 #[cfg(target_os = "macos")]
@@ -81,6 +82,8 @@ mod ssh_tunnel;
 mod interaction_tests;
 #[cfg(test)]
 mod hud_navigation_tests;
+#[cfg(test)]
+mod focus_order_tests;
 #[cfg(test)]
 mod ui_performance;
 #[cfg(test)]
@@ -1225,6 +1228,32 @@ impl Mercury {
         }
         Task::none()
     }
+    /// Tab and Shift+Tab move between the text fields of a settings page.
+    fn settings_tab(&self, event: &keyboard::Event, status: iced::event::Status) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, .. } = event else { return None };
+        let plain = modifiers.is_empty() || *modifiers == keyboard::Modifiers::SHIFT;
+        if status == iced::event::Status::Captured || !plain || !self.settings_uncovered() { return None; }
+        // A shortcut someone bound to Tab keeps it.
+        if self.shortcuts.bindings().action_for_event(event, false).is_some() { return None; }
+        Some(focus_order::step(!modifiers.shift()))
+    }
+    /// A settings page with nothing layered over it.
+    fn settings_uncovered(&self) -> bool {
+        let covered = [
+            self.commands.is_open(),
+            self.models.picker,
+            self.onboarding.open,
+            self.tray.open,
+            self.usage_stats.dialog,
+            self.tls_prompt.is_some(),
+            // The pane sends every key to the bot's own desktop.
+            self.bot_screen.live_open(),
+            // Keys from these windows arrive here too, without saying where they were pressed.
+            self.quick_entry.window.is_some(),
+            self.hud.on,
+        ];
+        matches!(self.screen, Screen::Provider | Screen::Import) && !covered.contains(&true)
+    }
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
@@ -1234,7 +1263,7 @@ impl Mercury {
             if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
             return Task::none();
         }
-        if let Some(task)=reasoning::keyboard(self,&event){return task;}
+        if let Some(task)=reasoning::keyboard(self,&event).or_else(||self.settings_tab(&event,status)){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
         if self.commands.is_open() {

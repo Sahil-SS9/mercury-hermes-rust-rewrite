@@ -30,11 +30,15 @@ pub(super) enum View {
 }
 
 pub(super) fn provider(app: &Mercury) -> Element<'_, Message> {
-    responsive(move |size| shell(app, size.width, false)).into()
+    page_frame(responsive(move |size| shell(app, size.width, false)))
 }
 
 pub(super) fn imports(app: &Mercury) -> Element<'_, Message> {
-    responsive(move |size| shell(app, size.width, true)).into()
+    page_frame(responsive(move |size| shell(app, size.width, true)))
+}
+
+fn page_frame<'a>(page: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(page).id(super::focus_order::PAGE).width(Fill).height(Fill).into()
 }
 
 pub(super) fn page(app: &Mercury, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
