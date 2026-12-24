@@ -38,6 +38,8 @@ The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, m
 
 ## Reconnect and recover
 
+The [optional OpenAI server](../crates/plugins/openai/README.md) follows the same admission across a disconnected stream and a keyed retry. The gateway validates the profile, saved session and operator before exposing a Responses receipt. The adapter formats events and redacts tool details. Closing the HTTP stream detaches that observer. Only an explicit cancellation targets the background admission.
+
 - At startup, the [desktop](../crates/desktop/src/session_catalog.rs) uses one [catalog snapshot](../crates/library/src/catalog_snapshot.rs) for onboarding, project selection, local tabs, the active chat and the sidebar. An explicit window request takes priority over the saved tab and last active chat. Each refresh reads fresh metadata. Remote connections restore their own chat lists.
 - The [sidebar](../crates/desktop/src/chat_view/listing.rs) searches the local catalog immediately. For remote chats it waits 150 ms after the last edit, then requests one listing. Clearing the search or changing the archive filter refreshes immediately. A reply can update chats, projects, profiles or errors only while the connection, chat and listing request are still current.
 - For a hosted gateway with cursor paging, the [desktop client](../crates/desktop/src/remote.rs) keeps the first occurrence of each chat ID and passes the next cursor back when it reaches the requested limit. A repeated cursor or a page with no new chats ends that listing.

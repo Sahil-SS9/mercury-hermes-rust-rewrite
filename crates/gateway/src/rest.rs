@@ -1356,6 +1356,8 @@ pub(super) mod mobile {
 /// The gateway owns credentials, resource limits, sessions and admission.
 pub mod inbound {
     use crate::*;
+    pub use run_projection::inbound::{Caller, Failure, Mode, Ticket};
+    use run_projection::inbound::{RequestLocks, parse, rpc_error, unavailable};
     use mercury_engine::Turn;
     pub use mercury_engine::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENTS};
     impl ImageDataPart {
@@ -1380,14 +1382,14 @@ pub mod inbound {
         (adapter.routes)()
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
             .route_layer(axum::middleware::from_fn_with_state(
-                (shared.clone(), adapter),
+                (shared.clone(), adapter, RequestLocks::default()),
                 authorize,
             ))
             .with_state(Service(shared.clone()))
     }
 
     async fn authorize(
-        State((shared, adapter)): State<(Arc<Shared>, Adapter)>,
+        State((shared, adapter, locks)): State<(Arc<Shared>, Adapter, RequestLocks)>,
         request: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> Response {
@@ -1400,13 +1402,10 @@ pub mod inbound {
         if access.member().is_some() || !access.provider_admin() {
             return (adapter.rejected)(StatusCode::FORBIDDEN);
         }
-        if access
-            .revoked
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
+        if access.inactive() {
             return (adapter.rejected)(StatusCode::UNAUTHORIZED);
         }
+        parts.extensions.insert(Caller::new(access, locks));
         next.run(axum::extract::Request::from_parts(parts, body))
             .await
     }
@@ -1420,32 +1419,6 @@ pub mod inbound {
         pub history: Vec<(String, Vec<ImageDataPart>, String)>,
     }
 
-    pub struct Outcome {
-        pub id: String,
-        pub session_id: String,
-        pub model: String,
-        pub text: String,
-        pub complete: bool,
-        pub usage: Option<Value>,
-    }
-    #[derive(Debug)]
-    pub struct Failure {
-        pub status: StatusCode,
-        pub message: String,
-        pub code: String,
-    }
-    impl Failure {
-        fn server(status: StatusCode, message: impl Into<String>, code: &str) -> Self {
-            Self {
-                status,
-                message: message.into(),
-                code: code.into(),
-            }
-        }
-        fn invalid(message: impl Into<String>, _: Option<&str>) -> Self {
-            Self::server(StatusCode::BAD_REQUEST, message, "invalid_params")
-        }
-    }
     #[derive(Clone, PartialEq, Eq)]
     pub struct ImageDataPart {
         pub name: String,
@@ -1466,127 +1439,6 @@ pub mod inbound {
     }
 
     const MAX_BODY: usize = MAX_ATTACHMENT_TOTAL_BYTES * 2 + MAX_PROMPT_BYTES;
-    const TURN_TIMEOUT: Duration = Duration::from_secs(600);
-    const POLL_INTERVAL: Duration = Duration::from_millis(100);
-    struct Finished {
-        status: String,
-        outcome: Option<String>,
-        text: String,
-
-        turn_index: Option<usize>,
-    }
-
-    async fn wait_for_turn(
-        shared: &Arc<Shared>,
-        session: &Arc<LiveSession>,
-        submission_id: &str,
-    ) -> Result<Finished, Failure> {
-        let deadline = Instant::now() + TURN_TIMEOUT;
-        loop {
-            if shared.shutdown.is_cancelled() {
-                return Err(Failure::server(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Gateway is shutting down",
-                    "gateway_shutting_down",
-                ));
-            }
-            if Instant::now() >= deadline {
-                return Err(Failure::server(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "The agent turn did not complete within the inbound adapter time limit",
-                    "gateway_timeout",
-                ));
-            }
-            {
-                let view = lock(&session.view);
-                if let Some(receipt) = view
-                    .authority
-                    .receipts
-                    .iter()
-                    .find(|receipt| receipt.input_id.as_deref() == Some(submission_id))
-                    && matches!(receipt.status.as_str(), "terminal" | "unknown")
-                {
-                    let turn_text = receipt.turn_index.and_then(|turn| {
-                        view.history.turns.get(turn).and_then(|turn| {
-                            turn.entries.iter().rev().find_map(|entry| match entry {
-                                Entry::Assistant { text, .. } if !text.is_empty() => {
-                                    Some(text.clone())
-                                }
-                                _ => None,
-                            })
-                        })
-                    });
-                    let result = receipt.result.clone().unwrap_or(Value::Null);
-                    let text = result["text"]
-                        .as_str()
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_owned)
-                        .or(turn_text)
-                        .unwrap_or_default();
-
-                    return Ok(Finished {
-                        status: receipt.status.clone(),
-                        outcome: receipt.outcome.clone(),
-                        text,
-
-                        turn_index: receipt.turn_index,
-                    });
-                }
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-
-    async fn turn_usage(dir: PathBuf, turn_index: Option<usize>) -> Option<Value> {
-        let records = tokio::task::spawn_blocking(move || mercury_engine::usage::read(&dir))
-            .await
-            .ok()?
-            .ok()?;
-        let turn = turn_index?;
-        let mut prompt_tokens = 0u64;
-        let mut completion_tokens = 0u64;
-        let mut reported = false;
-        for record in records.iter().filter(|record| record.turn == turn) {
-            reported = true;
-            prompt_tokens = prompt_tokens.saturating_add(record.usage.prompt());
-            completion_tokens = completion_tokens.saturating_add(record.usage.output);
-        }
-        reported.then(|| {
-            json!({
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens.saturating_add(completion_tokens),
-            })
-        })
-    }
-
-    fn rpc_error(error: &RpcError) -> Failure {
-        let reason = error.data["reason"].as_str().unwrap_or("");
-        match reason {
-            "owner_draining" | "shutdown" => Failure::server(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Gateway request failed",
-                reason,
-            ),
-            // Static message: session-open errors can embed library/IO detail.
-            "not_found" => Failure::server(
-                StatusCode::NOT_FOUND,
-                "Session not found",
-                "session_not_found",
-            ),
-            "invalid_params" => Failure::invalid("Gateway request failed", None),
-            "admission_conflict" => Failure::server(
-                StatusCode::CONFLICT,
-                "Submission identity was reused with a different payload",
-                "admission_conflict",
-            ),
-            _ => Failure::server(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "The gateway could not run this request",
-                "internal_error",
-            ),
-        }
-    }
     /// Stage decoded image parts into the session snapshot store. Capture
     /// errors surface as a static server message: they carry paths and IO
     /// detail that stay server-side, and never image bytes. The set caps
@@ -1799,6 +1651,37 @@ pub mod inbound {
     }
 
     impl Service {
+        pub async fn retrieve(&self, caller: Caller, id: &str) -> Result<Ticket, Failure> {
+            let run = parse(&self.0.profile_id, id)?;
+            let session = continued_session(&self.0, &run.session)
+                .await
+                .map_err(|_| unavailable())?;
+            let mode = {
+                let view = lock(&session.view);
+                let actor = caller.access.effect_actor();
+                let input = view
+                    .authority
+                    .receipts
+                    .iter()
+                    .find(|r| r.id == run.admission && r.actor.as_ref() == Some(&actor))
+                    .and_then(|r| r.input_id.as_deref())
+                    .ok_or_else(unavailable)?;
+                match input.split_once(':') {
+                    Some(("inbound-response", _)) => Mode::Response,
+                    Some(("inbound-background", _)) => Mode::Background,
+                    _ => return Err(unavailable()),
+                }
+            };
+            Ok(Ticket::new(
+                self.0.clone(),
+                caller,
+                session,
+                run.session,
+                run.admission,
+                mode,
+            ))
+        }
+
         pub fn model(&self) -> String {
             self.0.profile_model().config.model
         }
@@ -1829,7 +1712,9 @@ pub mod inbound {
             )))
         }
 
-        pub async fn submit(&self, input: Submission) -> Result<Outcome, Failure> {
+        pub async fn begin(
+            &self, caller: Caller, mode: Mode, input: Submission,
+        ) -> Result<Ticket, Failure> {
             let shared = self.0.clone();
             let Submission {
                 session: continuation,
@@ -1849,81 +1734,42 @@ pub mod inbound {
             }) {
                 return Err(Failure::invalid("Invalid request key", None));
             }
-            let completion_id = new_id();
-            let submission_id = match &idempotency_key {
-                Some(key) => format!("inbound:idem:{key}"),
-                None => format!("inbound:{completion_id}"),
+            // Serialize preparation only. A duplicate observes the same receipt
+            // without holding a lock for the lifetime of a stream or tool.
+            let guard = caller.lock(idempotency_key.as_deref()).await;
+            let suffix = idempotency_key.as_ref()
+                .map(|key| format!("idem:{key}")).unwrap_or_else(new_id);
+            let submission_id = mode.submission_id(&suffix);
+            let session_id = match &continuation {
+                Some(id) => id.clone(),
+                None => self.open_chat(&format!("inbound-chat:{suffix}"), requested_model.as_deref())?,
             };
-            let (session, session_id) = match &continuation {
-                Some(id) => {
-                    let session = continued_session(&shared, id).await?;
-                    (session, id.clone())
-                }
-                None => {
-                    let key = match &idempotency_key {
-                        Some(key) => format!("inbound-chat:idem:{key}"),
-                        None => format!("inbound-chat:{completion_id}"),
-                    };
-                    let session_id = self.open_chat(&key, requested_model.as_deref())?;
-                    let session = continued_session(&shared, &session_id).await?;
-                    let model = lock(&session.config).model.clone();
-                    check_model(&model, requested_model.as_deref())?;
-                    // Stable publication identities under an idempotency key: a
-                    // retry replays the same seed receipts instead of appending
-                    // the seeded history again under a fresh completion id.
-                    let seed_prefix = match &idempotency_key {
-                        Some(key) => format!("inbound-seed:idem:{key}"),
-                        None => format!("inbound-seed:{completion_id}"),
-                    };
-                    seed_history(
-                        &shared,
-                        &session,
-                        &seed_prefix,
-                        idempotency_key.is_some().then_some(submission_id.as_str()),
-                        &model,
-                        &history,
-                    )?;
-                    (session, session_id)
-                }
-            };
+            let session = continued_session(&shared, &session_id).await?;
             let model = lock(&session.config).model.clone();
             check_model(&model, requested_model.as_deref())?;
-            // Release decoded payloads before waiting for the queued turn.
+            // Reject conflicting retries before writing history or attachment blobs.
+            mode.check_retry(&session, &suffix)?;
+            if continuation.is_none() {
+                seed_history(
+                    &shared,
+                    &session,
+                    &format!("inbound-seed:{suffix}"),
+                    idempotency_key.is_some().then_some(submission_id.as_str()),
+                    &model,
+                    &history,
+                )?;
+            }
             drop(history);
             let attachments = capture_images(&session.dir, &images)?;
             drop(images);
-            shared
-                .submit_background_attachments(
-                    session.clone(),
-                    prompt_text,
-                    attachments,
-                    submission_id.clone(),
-                    true,
-                    None,
-                    None,
-                )
-                .await
+            let receipt = shared
+                .submit_inbound(session.clone(), prompt_text, attachments, submission_id,
+                    &run_projection::http_peer(&shared, &caller.access), mode != Mode::Background)
+                .await.map_err(|error| rpc_error(&error))?;
+            let admission = required_string(&receipt, "admission_id")
                 .map_err(|error| rpc_error(&error))?;
-            let finished = wait_for_turn(&shared, &session, &submission_id).await?;
-            let complete =
-                finished.status == "terminal" && finished.outcome.as_deref() == Some("complete");
-
-            if !complete && finished.text.is_empty() {
-                return Err(Failure::server(
-                    StatusCode::BAD_GATEWAY,
-                    "Agent run did not produce a response.",
-                    "agent_incomplete",
-                ));
-            }
-            let usage = turn_usage(session.dir.clone(), finished.turn_index).await;
-            Ok(Outcome {
-                id: completion_id,
-                session_id,
-                model,
-                text: finished.text,
-                complete,
-                usage,
-            })
+            drop(guard);
+            Ok(Ticket::new(shared, caller, session, session_id, admission.into(), mode))
         }
     }
     fn check_model(model: &str, requested: Option<&str>) -> Result<(), Failure> {

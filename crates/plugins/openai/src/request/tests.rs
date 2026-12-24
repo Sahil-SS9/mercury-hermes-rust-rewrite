@@ -159,12 +159,13 @@ fn completion_options_distinguish_disabled_unsupported_and_malformed_values() {
     for stream in [json!(false), json!("FaLsE"), Value::Null] {
         validate(json!({"stream":stream, "tools":[], "tool_choice":null, "n":1})).unwrap();
     }
-    validate(json!({"tools":null, "n":null})).unwrap();
+    assert!(!validate(json!({"tools":null, "n":null})).unwrap());
+    assert!(validate(json!({"stream":"TrUe"})).unwrap());
     for (body, code, param) in [
         (
-            json!({"stream":"TrUe"}),
-            Some("streaming_unsupported"),
-            "stream",
+            json!({"stream":false,"stream_options":{"include_usage":true}}),
+            None,
+            "stream_options",
         ),
         (json!({"stream":"sometimes"}), None, "stream"),
         (json!({"tools":[{}]}), Some("tools_unsupported"), "tools"),

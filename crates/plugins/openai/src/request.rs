@@ -393,7 +393,7 @@ pub(super) fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
 
 pub(super) fn validate_completion_options(
     body: &serde_json::Map<String, Value>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     if let Some(format) = body.get("response_format")
         && !format.is_null()
         && format.get("type").and_then(Value::as_str) != Some("text")
@@ -418,13 +418,16 @@ pub(super) fn validate_completion_options(
             ));
         }
     };
-    if streaming {
-        return Err(ApiError::coded(
-            StatusCode::BAD_REQUEST,
-            "Streaming is not supported by this gateway's OpenAI adapter yet; send stream=false",
-            "invalid_request_error",
-            "streaming_unsupported",
-            Some("stream"),
+    if let Some(options) = body.get("stream_options").filter(|value| !value.is_null())
+        && (!streaming
+            || options.as_object().is_none_or(|obj| {
+                obj.iter()
+                    .any(|(name, value)| name != "include_usage" || !value.is_boolean())
+            }))
+    {
+        return Err(ApiError::invalid(
+            "Only include_usage is supported on streams",
+            Some("stream_options"),
         ));
     }
     for name in ["functions", "function_call"] {
@@ -466,7 +469,7 @@ pub(super) fn validate_completion_options(
             Some("n"),
         ));
     }
-    Ok(())
+    Ok(streaming)
 }
 
 #[cfg(test)]
