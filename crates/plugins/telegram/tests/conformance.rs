@@ -883,3 +883,56 @@ async fn empty_polls_prove_continuity_and_a_verified_webhook_ends_the_poll_inter
     assert!(checkpoint().is_null());
     assert_eq!(model.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn an_unrelated_photo_downloads_before_the_slow_poll_finishes() {
+    use tokio::time::{Duration, timeout};
+
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut checks = fixture.pause_role_checks();
+    let mut settings = fixture.settings(false);
+    settings["access"]["operator_roles"] = json!(["telegram-admin:-100123"]);
+    let mut photo = message(360, 42, "");
+    photo["message"].as_object_mut().unwrap().remove("text");
+    photo["message"]["photo"] = json!([{"file_id":"private","file_size":4}]);
+    fixture
+        .api
+        .lock()
+        .unwrap()
+        .files
+        .insert("private".into(), b"data".to_vec());
+    fixture.queue(vec![
+        photo,
+        forum_message(361, 9, "first"),
+        forum_message(362, 9, "second"),
+        forum_message(363, 9, "third"),
+    ]);
+    fixture.create(&gateway, settings).await;
+
+    // A lookup can hold intake during one update. Releasing it must give the
+    // media worker a turn, even while the rest of this poll is still pending.
+    let mut fetched = false;
+    for _ in 0..3 {
+        let release = timeout(Duration::from_secs(10), checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if !fetched {
+            fetched = timeout(
+                Duration::from_secs(2),
+                until(|| !fixture.requests("getFile").is_empty()),
+            )
+            .await
+            .is_ok();
+        }
+        release.send(()).unwrap();
+    }
+    assert!(fetched, "unrelated upload waited for the entire poll");
+    wait_for_sent_replies(&gateway, 1).await;
+    let files = fixture.requests("getFile");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["file_id"], "private");
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(fixture.requests("sendMessage")[0]["chat_id"], 42);
+    gateway.shutdown().await.unwrap();
+}

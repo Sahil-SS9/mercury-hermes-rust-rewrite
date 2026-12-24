@@ -28,6 +28,7 @@ const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 #[derive(Default)]
 pub(super) struct BotApi {
     calls: Vec<(String, Value)>,
+    role_checks: Option<tokio::sync::mpsc::UnboundedSender<Release>>,
     batches: VecDeque<Vec<Value>>,
     pub(super) webhook: String,
     secret: String,
@@ -60,7 +61,7 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new()
-            .route("/{bot}/{method}", post(bot_api))
+            .route("/{bot}/{method}", post(controlled_api))
             .route("/{bot}/sendVoice", post(voice_upload))
             .route("/file/{bot}/documents/{file}", get(file_bytes))
             .with_state(api.clone());
@@ -346,4 +347,34 @@ pub(super) async fn opening() -> (tempfile::TempDir, Model, Fixture, RunningGate
     let fixture = Fixture::start().await;
     let gateway = model.gateway(root.path(), vec![]).await;
     (root, model, fixture, gateway)
+}
+
+// A test can hold one role lookup at a time without holding the Bot API's
+// mutex. Every other endpoint, including getFile, can still serve requests.
+type Release = tokio::sync::oneshot::Sender<()>;
+
+impl Fixture {
+    pub(super) fn pause_role_checks(&self) -> tokio::sync::mpsc::UnboundedReceiver<Release> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.api.lock().unwrap().role_checks = Some(tx);
+        rx
+    }
+}
+
+async fn controlled_api(
+    state: State<Arc<Mutex<BotApi>>>,
+    path: Path<(String, String)>,
+    body: Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let Path((_, method)) = &path;
+    if method == "getChatMember" {
+        let checks = state.0.lock().unwrap().role_checks.clone();
+        if let Some(checks) = checks {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            checks.send(release).unwrap();
+            wait.await.unwrap();
+            return answer(json!({"user":{"id":body["user_id"]},"status":"member"}));
+        }
+    }
+    bot_api(state, path, body).await
 }
