@@ -51,6 +51,25 @@ fn add_message(connection: &Connection, session: &str, role: &str, content: &str
 }
 
 #[test]
+fn named_profile_scope_bytes_are_stable_after_setup() {
+    let temporary = tempfile::tempdir().unwrap();
+    let registry = Library::open(temporary.path()).unwrap();
+    let home = registry.create_profile("reopen").unwrap().path;
+    let canonical = fs::canonicalize(&home).unwrap();
+    let first = Library::open(&home).unwrap();
+    let reopened = Library::open(home.join("")).unwrap();
+    assert_eq!(first.identity(), reopened.identity());
+    // Path equality ignores trailing separators. Profile-scoped IDs use the bytes.
+    for profile in [first, reopened] {
+        assert_eq!(profile.root().as_os_str(), canonical.as_os_str());
+    }
+
+    let missing = canonical.join("not-yet-created").join("child");
+    assert_eq!(Library::resolved_for_check(&missing).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+#[test]
 fn native_catalog_persists_workspace_selection_titles_and_distinct_histories() {
     let temporary = tempfile::tempdir().unwrap();
     let workspace = temporary.path().join("project");

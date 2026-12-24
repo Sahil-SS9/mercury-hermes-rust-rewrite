@@ -286,8 +286,20 @@ pub(super) async fn open_api_session(
 
 impl Run {
     pub(super) fn id(&self, shared: &Shared) -> String {
-        let tuple = json!([shared.profile_id, self.session, self.admission]);
+        // A hosted profile uses its absolute filesystem path internally.
+        // A public handle needs a stable scope, never the path itself.
+        self.encode_id(&crate::transcript_page::profile_key(&shared.library))
+    }
+
+    fn encode_id(&self, scope: &str) -> String {
+        let tuple = json!([scope, self.session, self.admission]);
         format!("run_{}", URL_SAFE_NO_PAD.encode(tuple.to_string()))
+    }
+
+    // Saved reservations and stream cursors can outlive an upgrade. Accept
+    // exact legacy handles for this profile and turn only as input.
+    pub(super) fn matches_id(&self, shared: &Shared, id: &str) -> bool {
+        self.id(shared) == id || self.encode_id(&shared.profile_id) == id
     }
 
     fn parse(shared: &Shared, id: &str) -> Result<Self, RpcError> {
@@ -296,10 +308,10 @@ impl Run {
             .filter(|s| s.len() <= 1024)
             .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
             .ok_or_else(unavailable)?;
-        let [profile, session, admission]: [String; 3] =
+        let [_, session, admission]: [String; 3] =
             serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
         let run = Self { session, admission };
-        if profile != shared.profile_id || run.id(shared) != id {
+        if !run.matches_id(shared, id) {
             return Err(unavailable());
         }
         Ok(run)

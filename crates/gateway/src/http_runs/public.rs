@@ -189,6 +189,7 @@ impl FromRequestParts<Arc<Shared>> for Target {
         let run = Run::lookup(shared, &access, &id)
             .await
             .map_err(|e| result(Err(e), StatusCode::OK, &access))?;
+        let id = run.id(shared);
         Ok(Self { access, run, id })
     }
 }
