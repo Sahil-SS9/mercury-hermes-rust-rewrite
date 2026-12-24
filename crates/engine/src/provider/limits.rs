@@ -320,6 +320,19 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_byte_cap_is_not_replayed() {
+        let mut error = crate::provider::provider_error(&serde_json::json!({
+            "status": 413, "error": {"message": "Request too large: 10 MB"}
+        }));
+        assert_eq!(crate::provider::is_byte_cap(&error), Some(true));
+        assert_eq!(crate::provider::is_overflow(&error), Some(true));
+        error.downcast_mut::<crate::provider::ProviderFailure>().unwrap().committed = true;
+        assert_eq!(crate::provider::is_byte_cap(&error), Some(false));
+        assert_eq!(crate::provider::is_overflow(&error), Some(false));
+        assert!(!crate::context::is_overflow(&error));
+    }
+
+    #[test]
     fn a_status_this_rule_does_not_own_names_no_limit() {
         for status in [None, Some(401), Some(422), Some(429), Some(500)] {
             assert_eq!(refused(status, OPENCODE_GO), None, "{status:?}");

@@ -226,6 +226,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
     bot_chat: Option<String>,
     dm_chain: bot_relay::DmChain,
+    image_shrinks: context::image_shrink::ImageShrinks,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -373,7 +374,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -387,7 +388,7 @@ impl Session {
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
             settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
-            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
+            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -810,9 +811,8 @@ impl Session {
             && !provider.config().contains_credential(&turn.prompt);
         let scoped_tools = if scoped_memory && selected == settings::MemoryProvider::Reliquary && self.settings.memory_tool {
             let mut tools = self.native_query.as_ref().map(|query| query.tools()).unwrap_or_default();
-            if tools.contains(&native_memory::MemoryTool::Context) {
-                tools.extend(native_memory::MemoryTool::context_tools(true));
-            }
+            let exact = tools.contains(&native_memory::MemoryTool::Context);
+            tools.extend(exact.then(|| native_memory::MemoryTool::context_tools(true)).unwrap_or_default());
             tools
         } else {
             Vec::new()
@@ -1059,12 +1059,15 @@ impl Session {
                 context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
             }
             let mut retried = false;
+            let mut shrink_attempts = 0u8;
+            let mut size_refusals = 0u8;
             let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
                 let mut request = messages.clone();
+                self.image_shrinks.apply(&mut request, &provider);
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
                 let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
                 if let Some(host) = &snapshot.host_system {
@@ -1233,18 +1236,12 @@ impl Session {
                         _ => {}
                     }
                 }
-                if !streamed && !retried {
-                    if let Err(error) = &reply && context::is_overflow(error) {
-                        retried = true;
-                        // The window is smaller than it was thought to be, or the body is larger
-                        // in bytes than the provider takes. Fit this request and send it again.
-                        hosted_effects::check()?;
-                        let budget = context::overflow_budget(&provider, request_size, error);
-                        self.fit_model_messages(
-                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
-                        ).await?;
-                        continue;
-                    }
+                if self.recover_size_refusal(
+                    index, &provider, &mut messages, advertised, continuation_route.as_deref(),
+                    events, request_size, &reply, streamed, &mut shrink_attempts, &mut retried, controls.restricted,
+                ).await? {
+                    context::image_shrink::count_size_refusal_retry(&mut size_refusals)?;
+                    continue;
                 }
                 match reply {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
@@ -1279,6 +1276,8 @@ impl Session {
                             }
                             provider = next;
                             continuation_route = route;
+                            shrink_attempts = 0;
+                            size_refusals = 0;
                             break;
                         }
                         active_route = active_provider_route(&provider);
