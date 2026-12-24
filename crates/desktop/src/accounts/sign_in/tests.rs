@@ -217,22 +217,87 @@ fn sign_out_checks_the_account_and_preserves_an_unconfirmed_status() {
     });
 }
 
+fn install_cli_sign_in(id: &str) -> (PathBuf, String) {
+    let cli = accounts::upstream_home().unwrap();
+    std::fs::create_dir_all(&cli).unwrap();
+    let path = cli.join("auth.json");
+    let contents =
+        serde_json::json!({"providers": {id: {"tokens": {"access_token": "fixture-cli"}}}})
+            .to_string();
+    std::fs::write(&path, &contents).unwrap();
+    (path, contents)
+}
+
+fn assert_saved_accounts(path: &Path, expected: serde_json::Value) {
+    let contents = std::fs::read_to_string(path).unwrap();
+    let plain = mercury_engine::secret::unseal(contents.trim()).unwrap();
+    // Do not print either credential store on failure.
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&plain).unwrap() == expected,
+        "the local store should contain only the unchanged neighbouring account"
+    );
+}
+
+#[test]
+fn disconnect_removes_the_saved_sign_in_then_reports_the_cli_owner() {
+    use serde_json::json;
+    use std::fs;
+
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let id = "xai-oauth";
+        let provider = accounts::provider(id).unwrap();
+        let (external, borrowed) = install_cli_sign_in(id);
+        let saved = mercury_engine::Session::default_dir()
+            .unwrap()
+            .join("accounts-oauth.json");
+        let neighbour = json!({"access_token": "fixture-other"});
+        let local = json!({id: {"access_token": "fixture-local"}, "minimax-oauth": neighbour});
+        fs::write(&saved, local.to_string()).unwrap();
+        assert_eq!(status(&app, provider).source, "Signed in here");
+
+        app.accounts.error = Some("prior error".into());
+        let _ = app.update(Message::Account(Action::Disconnect(id)));
+        assert!(app.accounts.error.is_none(), "saved sign-in removal failed");
+        let removed = format!("{} was removed.", provider.name);
+        assert!(
+            app.accounts.notice.as_deref() == Some(removed.as_str()),
+            "expected a removal notice for the selected account"
+        );
+        assert_saved_accounts(&saved, json!({"minimax-oauth": neighbour}));
+        assert_eq!(status(&app, provider).source, "upstream CLI");
+
+        // With no local grant left, the same action must leave the CLI signed in.
+        let _ = app.update(Message::Account(Action::Disconnect(id)));
+        assert!(app.accounts.notice.is_none());
+        let guidance = format!(
+            "{} is signed in through its own CLI — sign out there.",
+            provider.name
+        );
+        assert!(
+            app.accounts.error.as_deref() == Some(guidance.as_str()),
+            "expected instructions to sign out through the CLI"
+        );
+        assert_eq!(status(&app, provider).source, "upstream CLI");
+        assert!(
+            fs::read_to_string(external).unwrap() == borrowed,
+            "CLI credentials changed"
+        );
+        assert_saved_accounts(&saved, json!({"minimax-oauth": neighbour}));
+    });
+}
+
 #[test]
 fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
     use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::fs;
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
         let id = "xai-oauth";
         let provider = accounts::provider(id).unwrap();
-        let cli = accounts::upstream_home().unwrap();
-        fs::create_dir_all(&cli).unwrap();
-        let external = cli.join("auth.json");
-        let borrowed =
-            json!({"providers": {id: {"tokens": {"access_token": "fixture-cli"}}}}).to_string();
-        fs::write(&external, &borrowed).unwrap();
+        let (external, borrowed) = install_cli_sign_in(id);
 
         let saved = mercury_engine::Session::default_dir()
             .unwrap()
@@ -273,11 +338,6 @@ fn removing_an_expired_local_sign_in_reveals_the_cli_without_signing_it_out() {
             fs::read_to_string(external).unwrap() == borrowed,
             "removing a local sign-in changed the upstream CLI credentials"
         );
-        let contents = fs::read_to_string(&saved).unwrap();
-        let plain = mercury_engine::secret::unseal(contents.trim()).unwrap();
-        assert!(
-            serde_json::from_str::<Value>(&plain).unwrap() == json!({"minimax-oauth": neighbour}),
-            "the local store should contain only the unchanged neighbouring account"
-        );
+        assert_saved_accounts(&saved, json!({"minimax-oauth": neighbour}));
     });
 }
