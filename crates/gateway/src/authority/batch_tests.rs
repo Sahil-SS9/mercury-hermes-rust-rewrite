@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::authority::*;
     use crate::{EffectActor, MAX_PROMPT_BYTES};
     use crate::authority::batch::Budget;

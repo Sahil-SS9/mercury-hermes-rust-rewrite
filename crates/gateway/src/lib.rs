@@ -5147,8 +5147,8 @@ impl Shared {
     fn issue_ticket(&self) -> Option<String> {
         self.tickets.issue_owner(&self.profile_id)
     }
-
-    pub(crate) fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
+    #[cfg(test)]
+    fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
         if grant.validate().is_err() { return None; }
         self.tickets.issue_scoped(Principal::scoped(self.profile_id.clone(), grant))
     }
