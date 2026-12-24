@@ -1928,7 +1928,7 @@ pub(super) fn builtin_api_key_provider(kind: ProviderKind, base_url: &str) -> Op
 }
 fn is_generic_custom_name(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed.is_empty() || trimmed == "Custom endpoint" || trimmed == tr("Custom endpoint")
+    trimmed.is_empty() || trimmed == tr("Custom endpoint")
 }
 pub(super) fn endpoint_display_name(endpoint: &EndpointProfile) -> &str {
     if is_generic_custom_name(&endpoint.name)
