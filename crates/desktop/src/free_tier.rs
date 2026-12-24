@@ -9,8 +9,6 @@ use iced::{Subscription, Task};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
 
-const NOTICE: &str = "Free Nous inference is now available. Sign in with a Nous account to unlock more models and tools.";
-
 #[derive(Clone)]
 pub enum Action {
     Claimed(Result<Status, String>),
@@ -128,8 +126,10 @@ pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 
 /// Keep the answer, and show the availability notice once per identity.
 fn settle(app: &mut Mercury, status: Status) -> Task<Message> {
-    if status.notice_pending && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
-        app.note(tr(NOTICE));
+    // Without the account plugin the notice stays pending for a build that has it.
+    if status.notice_pending && let Some(offer) = super::billing_plugin::OFFER
+        && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
+        app.note(tr(offer));
     }
     app.free_tier.status = Some(Status { notice_pending: false, ..status });
     Task::none()
