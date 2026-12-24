@@ -66,7 +66,6 @@
     "crates/engine/src/mcp.rs#exchange": 30,
     "crates/engine/src/mcp_oauth.rs#authorization": 29,
     "crates/engine/src/mcp_oauth.rs#discover_until": 29,
-    "crates/engine/src/memory.rs#plan": 30,
     "crates/engine/src/plugins.rs#install_checkout_with_enabled": 41,
     "crates/engine/src/processes.rs#launch": 44,
     "crates/engine/src/processes/pty.rs#approved_agent_pty_is_reattachable_only_by_its_owner": 29,
