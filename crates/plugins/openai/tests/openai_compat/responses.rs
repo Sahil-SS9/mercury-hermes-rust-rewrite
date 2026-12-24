@@ -5,6 +5,7 @@ use tokio::time::{sleep, timeout};
 
 const FIRST: &str = "First 🌕 ";
 const LAST: &str = "then the rest.";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Option<Response> {
     let last = request["messages"].as_array()?.last()?;
@@ -74,33 +75,41 @@ fn post(gateway: &RunningGateway, path: &str) -> RequestBuilder {
     http()
         .post(format!("{}{path}", gateway.http_url()))
         .bearer_auth(gateway.token())
-        .timeout(Duration::from_secs(30))
 }
 
 fn get(gateway: &RunningGateway, path: &str) -> RequestBuilder {
     http()
         .get(format!("{}{path}", gateway.http_url()))
         .bearer_auth(gateway.token())
-        .timeout(Duration::from_secs(30))
 }
 
 async fn send(request: RequestBuilder, expected: StatusCode) -> Value {
-    let response = request.send().await.unwrap();
+    let response = request.timeout(HTTP_TIMEOUT).send().await.unwrap();
     let status = response.status();
     let body: Value = response.json().await.unwrap();
     assert_eq!(status, expected, "{body}");
     body
 }
 
-// A broken observer can keep sending empty events without ever closing.
-// Bound fixture output as well as request time, including before a provider gate opens.
+// A reqwest request timeout would keep counting while a tool waits for approval
+// or a queued turn waits for a previous one. Bound each phase of the fixture instead.
 struct FixtureStream {
     response: reqwest::Response,
     bytes: Vec<u8>,
 }
 
 impl FixtureStream {
-    fn new(response: reqwest::Response) -> Self {
+    async fn open(request: RequestBuilder) -> Self {
+        let (client, request) = request.build_split();
+        let request = request.unwrap();
+        assert!(
+            request.timeout().is_none(),
+            "SSE must not have a request-wide deadline"
+        );
+        let response = timeout(HTTP_TIMEOUT, client.execute(request))
+            .await
+            .expect("timed out waiting for stream headers")
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
             response.headers()[header::CONTENT_TYPE]
@@ -114,8 +123,16 @@ impl FixtureStream {
         }
     }
 
+    fn headers(&self) -> &reqwest::header::HeaderMap {
+        self.response.headers()
+    }
+
     async fn read_chunk(&mut self) -> bool {
-        let Some(chunk) = self.response.chunk().await.unwrap() else {
+        let next = timeout(HTTP_TIMEOUT, self.response.chunk())
+            .await
+            .expect("stream stopped making progress")
+            .unwrap();
+        let Some(chunk) = next else {
             return false;
         };
         assert!(
@@ -137,7 +154,12 @@ impl FixtureStream {
     }
 
     async fn finish(mut self) -> String {
-        while self.read_chunk().await {}
+        // Keep-alives can satisfy every read without ever reaching EOF.
+        timeout(Duration::from_secs(90), async {
+            while self.read_chunk().await {}
+        })
+        .await
+        .expect("stream did not terminate");
         String::from_utf8(self.bytes).unwrap()
     }
 }
@@ -235,12 +257,12 @@ async fn retrieval_stream_replays_the_stored_response_without_another_turn() {
     let path = format!("/v1/responses/{}", stored["id"].as_str().unwrap());
     let retrieve = |query: &str| get(&gateway, &format!("{path}?{query}"));
     assert_eq!(send(retrieve("stream=false"), StatusCode::OK).await, stored);
-    let response = retrieve("stream=true").send().await.unwrap();
+    let stream = FixtureStream::open(retrieve("stream=true")).await;
     assert_eq!(
-        response.headers()[SESSION_HEADER],
+        stream.headers()[SESSION_HEADER],
         stored["mercury"]["session_id"].as_str().unwrap()
     );
-    let frames = FixtureStream::new(response).finish().await;
+    let frames = stream.finish().await;
     let events = data(&frames);
     assert_eq!(events[0]["type"], "response.created");
     assert_eq!(events[0]["response"]["id"], stored["id"]);
@@ -278,14 +300,9 @@ async fn streams_deliver_before_settlement_and_complete_once() {
             post(&gateway, "/v1/responses")
                 .json(&json!({"input":"incremental sentinel","stream":true}))
         };
-        let response = request
-            .header(SESSION_HEADER, session)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert!(response.headers().contains_key(SESSION_HEADER));
-        let mut stream = FixtureStream::new(response);
+        let mut stream = FixtureStream::open(request.header(SESSION_HEADER, session)).await;
+        assert_eq!(stream.headers()["cache-control"], "no-store");
+        assert_eq!(stream.headers()[SESSION_HEADER], session);
         stream.expect_text(FIRST).await;
         release.store(true, Ordering::Relaxed);
         let frames = stream.finish().await;
@@ -335,9 +352,7 @@ async fn chat_usage_is_an_opt_in_final_chunk() {
     let request = post(&gateway, "/v1/chat/completions").json(&json!({
         "messages":[{"role":"user","content":"usage"}],"stream":true,
         "stream_options":{"include_usage":true}}));
-    let frames = FixtureStream::new(request.send().await.unwrap())
-        .finish()
-        .await;
+    let frames = FixtureStream::open(request).await.finish().await;
     let events = data(&frames);
     let last = events.last().unwrap();
     assert_eq!(last["choices"], json!([]));
@@ -398,7 +413,12 @@ async fn bad_capabilities_models_and_anonymous_requests_never_reach_inference() 
             gateway.http_url()
         )),
     ] {
-        let response = request.bearer_auth("invalid").send().await.unwrap();
+        let response = request
+            .bearer_auth("invalid")
+            .timeout(HTTP_TIMEOUT)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     assert_eq!(provider.requests.load(Ordering::Relaxed), 0);
@@ -455,6 +475,7 @@ async fn approve_marker(gateway: &RunningGateway, session: &str, admission: &str
         }))
     };
     let stale: Value = answer(generation.saturating_sub(1))
+        .timeout(HTTP_TIMEOUT)
         .send()
         .await
         .unwrap()
@@ -480,8 +501,7 @@ async fn disconnect_during_native_tool_execution_and_replay_only_one_effect() {
             .header("Idempotency-Key", "tool-retry")
             .json(&json!({"input":"approval fixture","background":true,"stream":stream}))
     };
-    let stream = request(&gateway, true).send().await.unwrap();
-    assert_eq!(stream.status(), StatusCode::OK);
+    let stream = FixtureStream::open(request(&gateway, true)).await;
     let session = stream.headers()[SESSION_HEADER].to_str().unwrap();
     let admission = stream.headers()["x-mercury-admission-id"].to_str().unwrap();
     let marker = library
@@ -498,8 +518,8 @@ async fn disconnect_during_native_tool_execution_and_replay_only_one_effect() {
     .await
     .unwrap();
     drop(stream);
-    let replay = request(&gateway, true).send().await.unwrap();
-    let frames = FixtureStream::new(replay).finish().await;
+    let replay = FixtureStream::open(request(&gateway, true)).await;
+    let frames = replay.finish().await;
     assert!(!frames.contains("fixture-marker.txt"));
     let events = data(&frames);
     assert_eq!(
@@ -547,19 +567,14 @@ async fn queued_responses_keep_individual_answers_and_usage() {
         wait_for_provider_requests(&provider, 1).await;
         let mut pending = vec![];
         for (input, count) in [("queued first", 7), ("queued second", 13)] {
-            let response = post(&gateway, "/v1/responses")
+            let request = post(&gateway, "/v1/responses")
                 .header(
                     SESSION_HEADER,
                     held["mercury"]["session_id"].as_str().unwrap(),
                 )
                 .header("Idempotency-Key", format!("queue-{count}"))
-                .json(&json!({"input":input,"stream":true,"background":background}))
-                .timeout(Duration::from_secs(45))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            pending.push((response, input, count));
+                .json(&json!({"input":input,"stream":true,"background":background}));
+            pending.push((FixtureStream::open(request).await, input, count));
         }
         assert_ne!(
             pending[0].0.headers()["x-mercury-admission-id"],
@@ -567,8 +582,8 @@ async fn queued_responses_keep_individual_answers_and_usage() {
         );
         assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
         release.store(true, Ordering::Relaxed);
-        for (response, input, count) in pending {
-            let events = data(&FixtureStream::new(response).finish().await);
+        for (stream, input, count) in pending {
+            let events = data(&stream.finish().await);
             let completed = &events.last().unwrap()["response"];
             assert_eq!(completed["status"], "completed", "{events:?}");
             assert_eq!(
@@ -598,18 +613,16 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
         post(owner, "/v1/responses")
             .header("Idempotency-Key", "narration")
             .json(&json!({"input":"narrated approval","background":true,"stream":stream}))
-            .timeout(Duration::from_secs(45))
     };
-    let response = request(&gateway, true).send().await.unwrap();
-    let session = response.headers()[SESSION_HEADER]
+    let mut stream = FixtureStream::open(request(&gateway, true)).await;
+    let session = stream.headers()[SESSION_HEADER]
         .to_str()
         .unwrap()
         .to_owned();
-    let admission = response.headers()["x-mercury-admission-id"]
+    let admission = stream.headers()["x-mercury-admission-id"]
         .to_str()
         .unwrap()
         .to_owned();
-    let mut stream = FixtureStream::new(response);
     stream.expect_text("checking fixture now").await;
     approve_marker(&gateway, &session, &admission).await;
     let frames = stream.finish().await;
@@ -637,7 +650,8 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
         send(request(&gateway, false), StatusCode::OK).await,
         *completed
     );
-    let frames = FixtureStream::new(request(&gateway, true).send().await.unwrap())
+    let frames = FixtureStream::open(request(&gateway, true))
+        .await
         .finish()
         .await;
     let replay = data(&frames);
