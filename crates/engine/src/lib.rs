@@ -750,70 +750,6 @@ impl Session {
         Ok(())
     }
 
-    /// Handle an uncommitted size refusal (byte cap or token overflow). Returns true when the
-    /// request should be resent after shrinking images or compacting.
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_size_refusal(
-        &mut self,
-        index: usize,
-        provider: &Provider,
-        messages: &mut Vec<Value>,
-        advertised: &[Value],
-        continuation_route: Option<&str>,
-        events: &Sender<Event>,
-        request_size: usize,
-        reply: &Result<provider::ProviderOutput>,
-        streamed: bool,
-        shrink_attempts: &mut u8,
-        retried: &mut bool,
-        restricted: bool,
-    ) -> Result<bool> {
-        if streamed { return Ok(false); }
-        let Err(error) = reply else { return Ok(false); };
-        if provider::is_byte_cap(error) == Some(true) {
-            let mut candidate = messages.clone();
-            self.image_shrinks.apply(&mut candidate, provider);
-            match context::image_shrink::body_cap_step(
-                &mut self.image_shrinks, &mut candidate, provider, error, shrink_attempts,
-            ) {
-                context::image_shrink::BodyCapStep::Retry => {
-                    hosted_effects::check()?;
-                    return Ok(true);
-                }
-                context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
-                    return Err(anyhow::anyhow!(context::image_shrink::single_turn_too_large_message(error)));
-                }
-                context::image_shrink::BodyCapStep::Compact => {}
-            }
-            if !*retried {
-                *retried = true;
-                // The body is larger in bytes than the provider takes. Fit this request and send it again.
-                hosted_effects::check()?;
-                let budget = context::overflow_budget(provider, request_size, error);
-                let before = context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
-                self.fit_model_messages(
-                    index, provider, messages, advertised, budget, continuation_route, events, restricted,
-                ).await?;
-                let after = context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
-                if context::image_shrink::compaction_reduced(before, after, error) {
-                    return Ok(true);
-                }
-            }
-            return Err(anyhow::anyhow!(context::image_shrink::request_too_large_message(error)));
-        }
-        if !*retried && context::is_overflow(error) {
-            *retried = true;
-            // The window is smaller than it was thought to be. Fit this request and send it again.
-            hosted_effects::check()?;
-            let budget = context::overflow_budget(provider, request_size, error);
-            self.fit_model_messages(
-                index, provider, messages, advertised, budget, continuation_route, events, restricted,
-            ).await?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     async fn run_model(
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
@@ -875,9 +811,8 @@ impl Session {
             && !provider.config().contains_credential(&turn.prompt);
         let scoped_tools = if scoped_memory && selected == settings::MemoryProvider::Reliquary && self.settings.memory_tool {
             let mut tools = self.native_query.as_ref().map(|query| query.tools()).unwrap_or_default();
-            if tools.contains(&native_memory::MemoryTool::Context) {
-                tools.extend(native_memory::MemoryTool::context_tools(true));
-            }
+            let exact = tools.contains(&native_memory::MemoryTool::Context);
+            tools.extend(exact.then(|| native_memory::MemoryTool::context_tools(true)).unwrap_or_default());
             tools
         } else {
             Vec::new()
@@ -1125,6 +1060,7 @@ impl Session {
             }
             let mut retried = false;
             let mut shrink_attempts = 0u8;
+            let mut size_refusals = 0u8;
             let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
@@ -1304,6 +1240,7 @@ impl Session {
                     index, &provider, &mut messages, advertised, continuation_route.as_deref(),
                     events, request_size, &reply, streamed, &mut shrink_attempts, &mut retried, controls.restricted,
                 ).await? {
+                    context::image_shrink::count_size_refusal_retry(&mut size_refusals)?;
                     continue;
                 }
                 match reply {
@@ -1340,6 +1277,7 @@ impl Session {
                             provider = next;
                             continuation_route = route;
                             shrink_attempts = 0;
+                            size_refusals = 0;
                             break;
                         }
                         active_route = active_provider_route(&provider);

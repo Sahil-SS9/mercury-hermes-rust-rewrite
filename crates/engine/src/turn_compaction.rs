@@ -154,4 +154,68 @@ impl Session {
         );
         Ok(())
     }
+
+    /// Handle an uncommitted size refusal (byte cap or token overflow). Returns true when the
+    /// request should be resent after shrinking images or compacting.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn recover_size_refusal(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        messages: &mut Vec<serde_json::Value>,
+        advertised: &[serde_json::Value],
+        continuation_route: Option<&str>,
+        events: &async_channel::Sender<crate::Event>,
+        request_size: usize,
+        reply: &anyhow::Result<crate::provider::ProviderOutput>,
+        streamed: bool,
+        shrink_attempts: &mut u8,
+        retried: &mut bool,
+        restricted: bool,
+    ) -> anyhow::Result<bool> {
+        if streamed { return Ok(false); }
+        let Err(error) = reply else { return Ok(false); };
+        if crate::provider::is_byte_cap(error) == Some(true) {
+            let mut candidate = messages.clone();
+            self.image_shrinks.apply(&mut candidate, provider);
+            match crate::context::image_shrink::body_cap_step(
+                &mut self.image_shrinks, &mut candidate, provider, error, shrink_attempts,
+            ) {
+                crate::context::image_shrink::BodyCapStep::Retry => {
+                    crate::hosted_effects::check()?;
+                    return Ok(true);
+                }
+                crate::context::image_shrink::BodyCapStep::SingleTurnTooLarge => {
+                    return Err(anyhow::anyhow!(crate::context::image_shrink::single_turn_too_large_message(error)));
+                }
+                crate::context::image_shrink::BodyCapStep::Compact => {}
+            }
+            if !*retried {
+                *retried = true;
+                // The body is larger in bytes than the provider takes. Fit this request and send it again.
+                crate::hosted_effects::check()?;
+                let budget = crate::context::overflow_budget(provider, request_size, error);
+                let before = crate::context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
+                self.fit_model_messages(
+                    index, provider, messages, advertised, budget, continuation_route, events, restricted,
+                ).await?;
+                let after = crate::context::image_shrink::wire_bytes(messages, &self.image_shrinks, provider);
+                if crate::context::image_shrink::compaction_reduced(before, after, error) {
+                    return Ok(true);
+                }
+            }
+            return Err(anyhow::anyhow!(crate::context::image_shrink::request_too_large_message(error)));
+        }
+        if !*retried && crate::context::is_overflow(error) {
+            *retried = true;
+            // The window is smaller than it was thought to be. Fit this request and send it again.
+            crate::hosted_effects::check()?;
+            let budget = crate::context::overflow_budget(provider, request_size, error);
+            self.fit_model_messages(
+                index, provider, messages, advertised, budget, continuation_route, events, restricted,
+            ).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }

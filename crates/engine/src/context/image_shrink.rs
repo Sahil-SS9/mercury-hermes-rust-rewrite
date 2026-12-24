@@ -445,6 +445,22 @@ fn single_turn_exceeds(messages: &[Value], error: &str) -> bool {
     serialized_value_bytes(user) >= limit
 }
 
+/// How many times one request may be resent after a size refusal on a single route. The
+/// recovery step bounds itself; this is the caller's guard against a recovery that keeps
+/// reporting progress.
+pub(crate) const MAX_SIZE_REFUSAL_RETRIES: u8 = 3;
+
+/// Count one accepted size-refusal retry and fail once the route's allowance is spent.
+pub(crate) fn count_size_refusal_retry(retries: &mut u8) -> anyhow::Result<()> {
+    *retries += 1;
+    if *retries > MAX_SIZE_REFUSAL_RETRIES {
+        anyhow::bail!(
+            "The provider refused the request for its size after {MAX_SIZE_REFUSAL_RETRIES} recovery attempts."
+        );
+    }
+    Ok(())
+}
+
 /// Whether compaction reduced the request enough to be worth resending: it either crossed
 /// below the provider's declared cap or dropped at least 5% of the serialized bytes.
 pub(crate) fn compaction_reduced(before: usize, after: usize, error: &anyhow::Error) -> bool {
@@ -1466,6 +1482,18 @@ mod tests {
         let mut tiny = vec![json!({"role":"user","content":"short"})];
         let step = body_cap_step(&mut cache, &mut tiny, &route, &error, &mut attempts);
         assert!(matches!(step, BodyCapStep::Compact));
+    }
+
+    #[test]
+    fn size_refusal_retry_cap_allows_three_retries_then_fails() {
+        let mut retries = 0u8;
+        for attempt in 1..=MAX_SIZE_REFUSAL_RETRIES {
+            count_size_refusal_retry(&mut retries).expect("retry within the allowance");
+            assert_eq!(retries, attempt);
+        }
+        let error = count_size_refusal_retry(&mut retries).expect_err("retry beyond the allowance");
+        assert!(error.to_string().contains("3 recovery attempts"), "{error}");
+        assert_eq!(retries, MAX_SIZE_REFUSAL_RETRIES + 1);
     }
 
     fn message_after_step_unchanged(messages: &[Value]) -> bool {
