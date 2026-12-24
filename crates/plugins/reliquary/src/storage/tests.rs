@@ -889,3 +889,94 @@ fn restoring_an_export_at_the_same_path_enrolls_independent_memory_owners() {
     assert!(original_rels.iter().all(|owner| !restored.instances.contains_key(owner)));
     assert_ne!(original_phy, restored.phy);
 }
+
+#[test]
+fn a_managed_mount_does_not_adopt_a_revision_read_after_project_registration() -> Result<()> {
+    changing_project_during_mount(false)
+}
+
+#[test]
+fn a_legacy_mount_does_not_adopt_a_revision_read_after_project_registration() -> Result<()> {
+    changing_project_during_mount(true)
+}
+
+fn changing_project_during_mount(legacy: bool) -> Result<()> {
+    use mercury_library::memory_plugin::MemoryStore;
+    let temp = tempfile::tempdir()?;
+    let (library, project, name) = if legacy {
+        let (_, home, ..) = legacy_profile(temp.path());
+        (Library::open(home)?, "project-id".to_owned(), "work")
+    } else {
+        let library = Library::open(temp.path().join("profile"))?;
+        let path = temp.path().join("workspace");
+        fs::create_dir(&path)?;
+        let project = library.add_project(&path)?;
+        (library, project.id, "default")
+    };
+    let home = library.root();
+    let a = Rel::create(temp.path().join("a.rel"))?;
+    let b = Rel::create(temp.path().join("b.rel"))?;
+    let grant = |owner: &Rel| {
+        ProfileSettings::update(
+            &library,
+            json!({
+                "memory_provider":"reliquary",
+                "memory_persistent_agent":true,
+                "memory_shared_project_rels":{project.clone():owner.path()}
+            })
+            .as_object()
+            .unwrap(),
+        )
+    };
+    grant(&a)?;
+
+    // Use both real registration paths, holding the service lease. Change
+    // the grant after owner selection but before construction of the reader.
+    let (directory, registered, service, projects) = if legacy {
+        let directory = home.join("reliquary");
+        let service = lease(&directory, "service.lock")?;
+        let id = legacy_profile_id(&directory, name)?;
+        let topology = Topology::load(&directory, &id, false)?;
+        let registered = topology.apply_profile_registration(home, &directory)?;
+        (directory, registered, service, None)
+    } else {
+        drop(open(&library, name, true)?.unwrap());
+        let mut location = Location::load(home)?.unwrap();
+        let projects = library.projects()?;
+        let (directory, registered, service) =
+            sync_managed_projects(home, name, &mut location, &projects)?;
+        (directory, registered, service, Some(projects))
+    };
+    assert_eq!(
+        Topology::read(&directory)?.project_owners()[&project],
+        a.owner_id()
+    );
+    let enrollment = read_state(regular_file(&directory.join(ENROLLMENT))?.unwrap())?;
+    grant(&b)?;
+    let stale = EmbeddedMemory::mount(
+        home.to_owned(),
+        directory.clone(),
+        enrollment,
+        registered,
+        projects,
+        service,
+    )?;
+    assert!(
+        stale.needs_profile_remount()?,
+        "a new request would trust A under B's settings"
+    );
+    assert!(
+        stale.check_active_phy_scope().is_err(),
+        "a stale reader could use the old project"
+    );
+    drop(stale);
+
+    let current = open(&library, name, false)?.unwrap();
+    current.check_active_phy_scope()?;
+    assert!(!current.needs_profile_remount()?);
+    assert_eq!(
+        Topology::read(&directory)?.project_owners()[&project],
+        b.owner_id()
+    );
+    Ok(())
+}

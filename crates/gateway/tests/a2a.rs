@@ -370,9 +370,13 @@ async fn expired_binding_cannot_read_or_submit_after_lease_transfer() {
         "session_id":receiver.session_id, "route_generation":3, "hosted_room":true,
         "token_sha256":hex(digest::digest(&digest::SHA256, receiver.token.as_bytes()).as_ref())
     });
+    let replacement = json!({
+        "session_id":receiver.session_id, "route_generation":5,
+        "token_sha256":hex(digest::digest(&digest::SHA256, receiver.other_token.as_bytes()).as_ref())
+    });
     fs::write(
         home.join("a2a.json"),
-        json!({"inbound":[binding]}).to_string(),
+        json!({"inbound":[binding, replacement]}).to_string(),
     )
     .unwrap();
     receiver.owner = receiver.host.start_profile(config).await.unwrap();
@@ -395,18 +399,38 @@ async fn expired_binding_cannot_read_or_submit_after_lease_transfer() {
     let task = &sent["result"]["task"];
     assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{sent}");
     let params = json!({"id":task["id"]});
+    receiver
+        .reject(
+            &http,
+            &receiver.other_token,
+            "GetTask",
+            params.clone(),
+            -32001,
+        )
+        .await;
     let expiry = route["hosted_room"]["expires_at_ms"].as_i64().unwrap();
     let remaining = (expiry - chrono::Utc::now().timestamp_millis()).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+    for method in ["GetTask", "CancelTask"] {
+        receiver
+            .reject(&http, &receiver.token, method, params.clone(), -32001)
+            .await;
+    }
     receiver
-        .reject(&http, &receiver.token, "GetTask", params.clone(), -32001)
+        .reject(
+            &http,
+            &receiver.token,
+            "SendMessage",
+            message("lease-1", "leased turn"),
+            -32001,
+        )
         .await;
     let new_route = owner.request("session.handoff", json!({
         "session_id":receiver.session_id, "expected_route_generation":3, "request_id":"return", "peer":null
     })).await.unwrap();
     assert_eq!(new_route["generation"], 4);
     receiver
-        .reject(&http, &receiver.token, "GetTask", params, -32001)
+        .reject(&http, &receiver.token, "GetTask", params.clone(), -32001)
         .await;
     receiver
         .reject(
@@ -418,8 +442,68 @@ async fn expired_binding_cannot_read_or_submit_after_lease_transfer() {
         )
         .await;
     assert_eq!(model.state.prompts.lock().unwrap().len(), 1);
+    check_replacement_tenant(&receiver, &owner, &http, params).await;
+    assert_eq!(model.state.prompts.lock().unwrap().len(), 2);
     drop(owner);
     assert!(receiver.host.stop_profile(home).await.unwrap());
+}
+
+async fn check_replacement_tenant(
+    receiver: &Receiver,
+    owner: &GatewayClient,
+    http: &Client,
+    retired: Value,
+) {
+    // A new tenant takes the very same session, using the same context label
+    // and upstream message ID. Only the new grant may expose its own task.
+    let route = owner.request("session.handoff", json!({
+        "session_id":receiver.session_id,"expected_route_generation":4,"request_id":"replacement",
+        "peer":{"agent":"worker","tenant":"replacement","actor":"worker","context_id":CONTEXT}
+    })).await.unwrap();
+    assert_eq!(route["generation"], 5);
+    for method in ["GetTask", "CancelTask"] {
+        receiver
+            .reject(http, &receiver.other_token, method, retired.clone(), -32001)
+            .await;
+    }
+    let mut send = message("lease-1", "new tenant work");
+    send["tenant"] = json!("replacement");
+    send["message"]["contextId"] = json!(CONTEXT);
+    let mut completed = None;
+    for _ in 0..2 {
+        let response: Value = receiver
+            .rpc(http, "SendMessage", send.clone())
+            .bearer_auth(&receiver.other_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let task = &response["result"]["task"];
+        assert_eq!(
+            task["status"]["state"], "TASK_STATE_COMPLETED",
+            "{response}"
+        );
+        assert_ne!(task["id"], retired["id"]);
+        assert_eq!(task["artifacts"][0]["parts"][0]["text"], "fixture-result-2");
+        assert!(task.get("history").is_none_or(|v| v == &json!([])));
+        assert!(!response.to_string().contains("fixture-result-1"));
+        if let Some(first) = completed.replace(task.clone()) {
+            assert_eq!(first, *task);
+        }
+    }
+    let current = json!({"id":completed.unwrap()["id"]});
+    for method in ["GetTask", "CancelTask"] {
+        receiver
+            .reject(http, &receiver.token, method, current.clone(), -32001)
+            .await;
+        let mut wrong_tenant = current.clone();
+        wrong_tenant["tenant"] = json!("fixture");
+        receiver
+            .reject(http, &receiver.other_token, method, wrong_tenant, -32001)
+            .await;
+    }
 }
 
 #[tokio::test]

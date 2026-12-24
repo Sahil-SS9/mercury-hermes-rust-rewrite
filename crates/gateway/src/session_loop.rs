@@ -1647,7 +1647,7 @@ mod tests {
     }
 
     #[test]
-    fn a_continue_on_a_running_goal_is_a_no_op_while_an_explicit_N_extends_the_budget() {
+    fn only_an_explicit_count_extends_the_budget_of_a_running_goal() {
         let mut state = LoopState::new(LoopSpec::goal("Ship".into()), 0);
         let id = state.id.clone();
         let round = state.goal.as_ref().unwrap().round;

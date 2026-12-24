@@ -266,7 +266,10 @@ async fn hydrate(
         .authorize_preparation(id.clone(), token.clone())
         .await?;
     let album = {
-        let _serial = connection.intake.lock().await;
+        let pending = connection.intake.lock().await;
+        if pending.holds(&item.event.room, &item.event.sender.id) {
+            return Ok(());
+        }
         close_album(ingress, &id)?
     };
     let Some(album) = album else { return Ok(()) };

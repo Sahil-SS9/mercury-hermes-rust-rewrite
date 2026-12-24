@@ -57,7 +57,7 @@ impl Library {
                 ..item.clone()
             }))
         };
-        let name = relative.rsplit('/').next().unwrap_or(relative).to_owned();
+        let name = preview::managed_skill_name(relative).to_owned();
         let files = match skill_files(&root.join(relative)) {
             Ok(files) => files,
             Err(error) => return pending(format!("Not staged: {error:#}")),
@@ -101,9 +101,17 @@ fn skill_files(folder: &Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![(folder.to_path_buf(), 0)];
     while let Some((directory, depth)) = pending.pop() {
+        ensure!(
+            fs::symlink_metadata(&directory)?.is_dir(),
+            "A skill must be a regular folder. Replace linked folders before importing"
+        );
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            ensure!(
+                kind.is_dir() || kind.is_file(),
+                "Replace linked or special entries with regular files and folders before importing"
+            );
             if kind.is_dir() && depth < 4 {
                 pending.push((entry.path(), depth + 1));
             } else if kind.is_file() {

@@ -98,10 +98,11 @@ impl Library {
                     .as_ref()
                     .and_then(|folder| by_folder.get(folder))
                     .map(String::as_str);
-                let (mut report, copied) = self.import_upstream_with_attachments(
-                    &history, id, project, Some(&current.attachment_digests),
-                    item.workspace.as_ref().is_some_and(|folder| remapped.contains(folder)),
-                )?;
+                let mode = ImportMode::Profile {
+                    attachments: &current.attachment_digests,
+                    remap_existing: item.workspace.as_ref().is_some_and(|folder| remapped.contains(folder)),
+                };
+                let (mut report, copied) = self.copy_upstream(&history, id, project, mode)?;
                 if project.is_none() && item.workspace.as_ref().is_some_and(|folder| !folder.is_dir()) {
                     report.warnings.push("Choose a replacement for the unavailable workspace, or continue without a project".to_owned());
                 }

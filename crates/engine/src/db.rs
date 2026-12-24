@@ -16,6 +16,15 @@ use std::{
 };
 
 pub const FILE: &str = "mercury.db";
+/// Opening the profile can modify these files even when the database is new.
+/// Import and backup check these names for aliases before touching the profile.
+pub const LIVE_DATABASE_FILES: [&str; 5] = [
+    FILE,
+    "mercury.db-wal",
+    "mercury.db-shm",
+    "mercury.db-journal",
+    "mercury.db.setup",
+];
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
 const SCHEMA_VERSION: i64 = 3;

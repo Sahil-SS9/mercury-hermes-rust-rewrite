@@ -2,7 +2,9 @@
 //! cleanup, credentials and provider selection; this plugin only reports
 //! whether a PDF page renderer is available and renders requested pages.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,24 +30,22 @@ pub struct RenderError {
 /// Whether `pdftoppm` is installed on this host. Looks up the executable in
 /// `PATH` without starting a process, so discovery stays cheap and honest.
 pub fn available() -> bool {
-    available_in(std::env::var_os("PATH"))
+    renderer_in(std::env::var_os("PATH")).is_some()
 }
 
-fn available_in(path: Option<OsString>) -> bool {
-    let Some(path) = path else { return false };
-    let candidates: &[&str] = if cfg!(windows) {
-        &["pdftoppm", "pdftoppm.exe"]
+// Use the same executable selection for discovery and rendering. A bare
+// command name can search the working directory before the advertised PATH.
+fn renderer_in(path: Option<OsString>) -> Option<PathBuf> {
+    let path = path?;
+    let name = if cfg!(windows) {
+        "pdftoppm.exe"
     } else {
-        &["pdftoppm"]
+        "pdftoppm"
     };
-    std::env::split_paths(&path).any(|directory| {
-        if directory.as_os_str().is_empty() {
-            return false;
-        }
-        candidates
-            .iter()
-            .any(|name| executable(&directory.join(name)))
-    })
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        .find(|candidate| executable(candidate))
 }
 
 fn executable(candidate: &Path) -> bool {
@@ -75,14 +75,10 @@ pub fn render(
     last_page: u32,
     timeout: Duration,
 ) -> Result<Vec<RenderedPage>, RenderError> {
-    render_with(
-        Path::new("pdftoppm"),
-        pdf,
-        dir,
-        first_page,
-        last_page,
-        timeout,
-    )
+    let program = renderer_in(std::env::var_os("PATH")).ok_or(RenderError {
+        message: NOT_INSTALLED,
+    })?;
+    render_with(&program, pdf, dir, first_page, last_page, timeout)
 }
 
 /// Render through `program`; tests use this to exercise a missing executable
@@ -148,16 +144,23 @@ fn render_with(
             message: "pdftoppm failed to render the PDF",
         });
     }
-    collect_pages(dir)
+    collect_pages(dir, first_page..=last_page)
 }
 
-fn collect_pages(dir: &Path) -> Result<Vec<RenderedPage>, RenderError> {
+fn collect_pages(
+    dir: &Path,
+    requested: RangeInclusive<u32>,
+) -> Result<Vec<RenderedPage>, RenderError> {
     let no_pages = || RenderError {
         message: "pdftoppm produced no pages (corrupt PDF?)",
     };
     let entries = std::fs::read_dir(dir).map_err(|_| no_pages())?;
-    let mut pages = Vec::new();
-    for entry in entries.flatten() {
+    let invalid = || RenderError {
+        message: "pdftoppm produced an invalid page set",
+    };
+    let mut pages = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| invalid())?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
             continue;
@@ -171,20 +174,18 @@ fn collect_pages(dir: &Path) -> Result<Vec<RenderedPage>, RenderError> {
         if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let Ok(page) = number.parse::<u32>() else {
-            continue;
-        };
-        pages.push(RenderedPage { page, path });
+        let page = number.parse::<u32>().map_err(|_| invalid())?;
+        if !requested.contains(&page) || !entry.file_type().map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        if pages.insert(page, RenderedPage { page, path }).is_some() {
+            return Err(invalid());
+        }
     }
-    pages.sort_by(|left, right| {
-        left.page
-            .cmp(&right.page)
-            .then_with(|| left.path.cmp(&right.path))
-    });
     if pages.is_empty() {
         return Err(no_pages());
     }
-    Ok(pages)
+    Ok(pages.into_values().collect())
 }
 
 #[cfg(test)]
@@ -296,6 +297,12 @@ mod tests {
         // SAFETY: every test in this crate serializes PATH access with PATH_LOCK.
         unsafe { std::env::set_var("PATH", "") };
         assert!(!available());
+        assert_eq!(
+            render(Path::new("input.pdf"), Path::new("."), 1, 1, Duration::ZERO)
+                .unwrap_err()
+                .message,
+            NOT_INSTALLED
+        );
         let dir = TempDir::new();
         let name = if cfg!(windows) {
             "pdftoppm.exe"
@@ -327,11 +334,11 @@ mod tests {
     #[test]
     fn availability_requires_an_executable_in_a_nonempty_path() {
         let _path = path_lock();
-        assert!(!available_in(None));
-        assert!(!available_in(Some(OsString::new())));
+        assert_eq!(renderer_in(None), None);
+        assert_eq!(renderer_in(Some(OsString::new())), None);
         let dir = TempDir::new();
         let path = Some(dir.path().as_os_str().to_owned());
-        assert!(!available_in(path.clone()));
+        assert_eq!(renderer_in(path.clone()), None);
         let name = if cfg!(windows) {
             "pdftoppm.exe"
         } else {
@@ -343,16 +350,54 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert!(
-                !available_in(path.clone()),
+                renderer_in(path.clone()).is_none(),
                 "a plain file is not executable"
             );
             std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(available_in(path));
+        assert_eq!(renderer_in(path), Some(candidate.clone()));
+        let second = TempDir::new();
+        std::fs::copy(&candidate, second.path().join(name)).unwrap();
+        let paths = std::env::join_paths([Path::new(""), dir.path(), second.path()]).unwrap();
+        assert_eq!(renderer_in(Some(paths)), Some(candidate));
         let directory_named_like_renderer = TempDir::new();
         std::fs::create_dir(directory_named_like_renderer.path().join(name)).unwrap();
         let directory_path = Some(directory_named_like_renderer.path().as_os_str().to_owned());
-        assert!(!available_in(directory_path));
+        assert_eq!(renderer_in(directory_path), None);
+    }
+
+    #[test]
+    fn only_distinct_regular_pages_in_the_requested_range_are_returned() {
+        let dir = TempDir::new();
+        let page = |name: &str| dir.path().join(format!("page-{name}.png"));
+        for number in ["02", "003"] {
+            std::fs::write(page(number), b"page").unwrap();
+        }
+        let pages = collect_pages(dir.path(), 2..=3).unwrap();
+        assert_eq!(pages.iter().map(|p| p.page).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(pages[0].path, page("02"));
+        // A valid first page must never cause an invalid batch to be accepted.
+        for number in ["1", "4", "2", "4294967296"] {
+            std::fs::write(page(number), b"extra").unwrap();
+            let error = collect_pages(dir.path(), 2..=3).unwrap_err();
+            assert_eq!(error.message, "pdftoppm produced an invalid page set");
+            std::fs::remove_file(page(number)).unwrap();
+        }
+        std::fs::create_dir(page("4")).unwrap();
+        assert!(collect_pages(dir.path(), 2..=4).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_link_is_never_returned_for_staging() {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        let source = outside.path().join("image.png");
+        std::fs::write(&source, b"private").unwrap();
+        std::os::unix::fs::symlink(&source, dir.path().join("page-1.png")).unwrap();
+        let error = collect_pages(dir.path(), 1..=1).unwrap_err();
+        assert_eq!(error.message, "pdftoppm produced an invalid page set");
+        assert_eq!(std::fs::read(source).unwrap(), b"private");
     }
 
     #[test]

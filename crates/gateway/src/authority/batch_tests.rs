@@ -1,6 +1,5 @@
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::authority::*;
     use crate::{EffectActor, MAX_PROMPT_BYTES};
     use crate::authority::batch::Budget;
@@ -211,11 +210,13 @@ mod tests {
             row.model_route_pinned = Some(false);
             row
         };
-        let first = inbound("first", "inbound:idem:one");
-        let second = inbound("second", "inbound:two");
-        let mut authority = queue(vec![first, second]);
-        assert_eq!(ids(&claim(&mut authority)), ["first"]);
-        assert_eq!(authority.receipts[1].status, "queued");
+        for prefix in ["inbound", "inbound-response", "inbound-background"] {
+            let first = inbound("first", &format!("{prefix}:idem:one"));
+            let second = inbound("second", &format!("{prefix}:two"));
+            let mut authority = queue(vec![first, second]);
+            assert_eq!(ids(&claim(&mut authority)), ["first"]);
+            assert_eq!(authority.receipts[1].status, "queued");
+        }
     }
 
     #[test]

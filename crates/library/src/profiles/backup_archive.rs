@@ -105,7 +105,6 @@ fn append_file_payload(
 }
 
 fn member_header(metadata: &fs::Metadata) -> std::io::Result<tar::Header> {
-    let modified = metadata.modified()?;
     let mut header = tar::Header::new_gnu();
     #[cfg(windows)]
     {
@@ -119,7 +118,21 @@ fn member_header(metadata: &fs::Metadata) -> std::io::Result<tar::Header> {
     #[cfg(unix)]
     header.set_metadata(metadata);
 
-    match modified.duration_since(std::time::UNIX_EPOCH) {
+    set_archive_time(&mut header, metadata.modified())?;
+    Ok(header)
+}
+
+fn set_archive_time(
+    header: &mut tar::Header,
+    modified: std::io::Result<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    // A file with an unrepresentable clock value can still be copied.
+    // Preserve real I/O failures instead of publishing a partial backup.
+    let time = match modified {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => std::time::UNIX_EPOCH,
+        other => other?,
+    };
+    match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(elapsed) => header.set_mtime(elapsed.as_secs()),
         Err(before_epoch) => {
             let elapsed = before_epoch.duration();
@@ -128,12 +141,26 @@ fn member_header(metadata: &fs::Metadata) -> std::io::Result<tar::Header> {
             header.as_old_mut().mtime.copy_from_slice(&seconds.to_be_bytes()[4..]);
         }
     }
-    Ok(header)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_invalid_timestamp_uses_the_epoch() {
+        use std::io::ErrorKind;
+
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(42);
+        set_archive_time(&mut header, Err(ErrorKind::InvalidData.into())).unwrap();
+        assert_eq!(header.mtime().unwrap(), 0);
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::Other] {
+            let result = set_archive_time(&mut header, Err(kind.into()));
+            assert_eq!(result.unwrap_err().kind(), kind);
+        }
+    }
 
     #[test]
     fn stages_archive_in_the_requested_destination_directory() {
@@ -334,18 +361,23 @@ mod tests {
     fn tar_timestamps_floor_fractions_and_encode_the_epoch_in_octal() {
         use std::time::{Duration, UNIX_EPOCH};
 
-        let root = tempfile::tempdir().unwrap();
-        let file = fs::File::create(root.path().join("notes.txt")).unwrap();
+        // Filesystems can round fractions and disagree on valid pre-epoch dates.
+        // Use a fraction that SystemTime can also represent on Windows.
+        let tick = Duration::from_nanos(100);
         let cases = [
+            (UNIX_EPOCH - Duration::from_secs(129), -129),
+            (UNIX_EPOCH - Duration::from_secs(1) - tick, -2),
             (UNIX_EPOCH - Duration::from_millis(1250), -2),
             (UNIX_EPOCH - Duration::from_secs(1), -1),
             (UNIX_EPOCH - Duration::from_millis(250), -1),
+            (UNIX_EPOCH - tick, -1),
             (UNIX_EPOCH, 0),
+            (UNIX_EPOCH + Duration::from_secs(1) - tick, 0),
             (UNIX_EPOCH + Duration::from_millis(1250), 1),
         ];
         for (modified, seconds) in cases {
-            file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
-            let header = member_header(&file.metadata().unwrap()).unwrap();
+            let mut header = tar::Header::new_gnu();
+            set_archive_time(&mut header, Ok(modified)).unwrap();
             assert_eq!(header.mtime().unwrap() as i64, seconds);
             let bytes = header.as_gnu().unwrap().mtime;
             if seconds < 0 {

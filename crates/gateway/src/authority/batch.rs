@@ -238,8 +238,8 @@ impl Authority {
             let own_execution = receipt
                 .input_id
                 .as_deref()
-                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:") || id.starts_with("inbound:"));
-            if receipt.model_route_pinned == Some(true) || own_execution {
+                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:"));
+            if receipt.model_route_pinned == Some(true) || own_execution || receipt.is_inbound_submission() {
                 return None;
             }
             return Some((scope, DrainSender::Result { actor, submitter: receipt.submitter.clone() }));

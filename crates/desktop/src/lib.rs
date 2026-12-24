@@ -176,33 +176,6 @@ pub unsafe fn capture_launch_environment() {
     unsafe { mercury_gateway::capture_report_environment(gateway) };
 }
 
-#[cfg(any(windows, test))]
-fn gateway_cli_needs_console(role: Option<&str>, action: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
-    let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
-    matches!(command, Some("status" | "drain" | "-h" | "--help" | "-V" | "--version"))
-        && missing_output && missing_error
-}
-
-#[test]
-fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
-    for command in ["status", "drain", "--help", "--version", "run", "host"] {
-        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
-            let expected = match command {
-                "status" | "drain" | "--help" | "--version" => missing_output && missing_error,
-                _ => false,
-            };
-            assert_eq!(
-                gateway_cli_needs_console(Some("gateway"), Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
-                expected,
-                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
-            );
-        }
-    }
-    assert!(!gateway_cli_needs_console(Some("gateway"), None, true, true));
-    assert!(gateway_cli_needs_console(Some("--version"), None, true, true));
-    assert!(!gateway_cli_needs_console(Some("--help"), None, false, true));
-}
-
 /// The HUD band names itself; the app window carries the build label, so a development build can be
 /// told apart from a release at a glance (the status bar can be hidden or crowded).
 fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
@@ -274,9 +247,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let handle = unsafe { GetStdHandle(stream) };
                 [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
             });
-            if gateway_cli_needs_console(role, std::env::args_os().nth(2).as_deref(), missing_output, missing_error) {
-                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-            }
+            local_gateway::attach_cli_console(
+                role, std::env::args_os().nth(2).as_deref(), [missing_output, missing_error],
+                || unsafe { AttachConsole(ATTACH_PARENT_PROCESS); },
+            );
         }
         if role != Some("gateway") {
             println!("Mercury {}", updates::current());
@@ -601,6 +575,7 @@ struct Mercury {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
+    draft_outbox: attachments::DraftOutbox,
     agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
@@ -628,7 +603,7 @@ struct Mercury {
     overlays: overlays::State, window_frame: window_frame::State,
     pets: pets::State,
     cron_ui: CronSidebar,
-    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, machine_versions: machine_versions::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, usage_frames: usage_frames::State, bot_screen: bot_screen::State,
+    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, machine_versions: machine_versions::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, usage_frames: usage_frames::Collector, bot_screen: bot_screen::State,
     appearance: appearance::State, system_dark: bool, color_picker: color_picker::State,
     /// The last mode the portal reported, kept as the fallback for when KDE's
     /// scheme file becomes unavailable.
@@ -667,9 +642,10 @@ impl Mercury {
             models: models::State::default(),
             voice: voice::State::default(),
             draft_files: attachments::DraftFiles::default(),
+            draft_outbox: attachments::DraftOutbox::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::Collector::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -949,21 +925,26 @@ impl Mercury {
         let revision=self.draft_revision;
         Task::perform(async move { tokio::time::sleep(std::time::Duration::from_millis(180)).await; revision }, Message::DraftIdle)
     }
-    fn save_draft(&self) -> Result<(), String> {
+    fn save_draft(&mut self) -> Result<(), String> {
         if self.chat.remote_not_ready() { return Ok(()); }
-        if let Some(current) = &self.current {
-            let draft = self.composer.text();
-            let path = current.directory.join("draft.txt");
-            if draft.trim().is_empty() {
-                match std::fs::remove_file(path) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) }
-            } else {
-                let temp = current.directory.join("draft.tmp");
-                std::fs::write(&temp, draft).map_err(|e| e.to_string())?;
-                std::fs::rename(temp, path).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        let Some(directory) = self.current.as_ref().map(|current| current.directory.clone()) else { return Ok(()); };
+        let draft = self.composer.text();
+        self.draft_outbox.persist(&directory, &draft)
     }
+    /// Save the open draft now. A failed write stays in the outbox and is reported, so
+    /// switching chats or leaving the editor still works while the disk is full.
+    fn remember_draft(&mut self) {
+        if let Err(error) = self.save_draft() {
+            self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));
+        }
+    }
+    /// The draft a chat shows on reopen: an unsaved write wins over the last committed file.
+    fn saved_or_pending_draft(&self, directory: &Path) -> String {
+        self.draft_outbox.pending(directory).map(str::to_owned)
+            .unwrap_or_else(|| std::fs::read_to_string(directory.join("draft.txt")).unwrap_or_default())
+    }
+    /// Stop cancels a send still waiting for acknowledgement, otherwise it stops the reply.
+    fn can_stop(&self) -> bool { self.running || self.chat.submitting }
     /// The remote scope of chat `id`, including rows outside the currently open scope.
     fn window_scope(&self, id: &str) -> WindowScope {
         if !self.chat.is_remote() { return WindowScope::default(); }
@@ -1050,12 +1031,19 @@ impl Mercury {
             Message::WorkspaceMemorySynced,
         )
     }
+    fn local_import_route(&self) -> bool {
+        self.connections.config.mode == connections::Mode::Local && !self.chat.is_remote()
+    }
+
     fn send(&mut self) -> Task<Message> {
         // Enter can repeat before the native attachment picker takes focus.
         if self.picking_file() {
             return Task::none();
         }
         let prompt = self.composer.text().trim().to_owned();
+        if let Some(path) = imports::command_path(&prompt) {
+            return self.import_from_composer(path);
+        }
         self.send_prompt(prompt, true)
     }
     /// The composer's two sends: Queue waits for the reply to finish, Interrupt replaces the
@@ -1071,14 +1059,14 @@ impl Mercury {
     }
     fn deliver_from_composer(&mut self, delivery: chat_view::Delivery) -> Task<Message> {
         let prompt = self.composer.text().trim().to_owned();
-        if delivery == chat_view::Delivery::Interrupt && self.running {
+        if !self.running || imports::command_path(&prompt).is_some() { return self.send(); }
+        if delivery == chat_view::Delivery::Interrupt {
             if !self.can_interrupt() {
                 self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
                 return Task::none();
             }
             return self.submit_gateway_interrupt(prompt);
         }
-        if !self.running { return self.send(); }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
         self.submit_gateway(prompt)
     }
@@ -1305,7 +1293,7 @@ impl Mercury {
             && let Some(message) = self.artifacts.portal_key(&event) { return self.update(Message::Artifacts(message)); }
         if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
             if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                if self.running { return self.update(Message::Stop); }
+                if self.can_stop() { return self.update(Message::Stop); }
                 self.settings_navigation_open = false;
                 self.screen = Screen::Chat; self.layout_menu = false; self.attach_menu = false;
             }
@@ -1313,11 +1301,11 @@ impl Mercury {
         }
         Task::none()
     }
-    /// How fast transcript text should reach the screen: at once for voice, slowly when unseen.
+    /// Voice stays live. Batch text when the chat is hidden or behind the model picker.
     fn stream_pacing_mode(&self) -> stream_pacing::Mode {
         if self.voice.conversation || (self.voice.recording && !self.voice.wake_listening) || self.voice.speaking.is_some() {
             stream_pacing::Mode::LiveVoice
-        } else if !self.chat_mounted() || self.minimized {
+        } else if !self.chat_mounted() || self.minimized || self.models.picker {
             stream_pacing::Mode::Hidden
         } else {
             stream_pacing::Mode::Visible
@@ -2206,12 +2194,7 @@ impl Mercury {
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
             Message::Git(action) => return self.git.update(action).map(Message::Git),
-            Message::Import(action) => {
-                let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
-                self.refresh_sessions();
-                if let Some(selected) = selected && !self.running { self.open_chat(selected); }
-                return task.map(Message::Import);
-            }
+            Message::Import(action) => return self.update_import(action),
             Message::ProjectDiscovery(action) => {
                 let (task, selected) = self.project_discovery.update(action, self.projects.clone());
                 let mut tasks = vec![task.map(Message::ProjectDiscovery)];
@@ -2245,12 +2228,14 @@ impl Mercury {
                 return Task::batch(tasks);
             }
             Message::Close => {
-                self.usage_frames.tick(chrono::Utc::now(), !self.minimized);
+                self.usage_frames.tick(!self.minimized);
                 self.voice.stop_all();
                 #[cfg(target_os="macos")]
                 if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(crate::tr_format!("Could not save window position: {error}", "无法保存窗口位置：{error}", "無法儲存視窗位置：{error}"));}}
                 if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); return Task::none(); }
-                if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
+                let current = self.save_draft();
+                let pending = self.draft_outbox.flush();
+                if let Err(error) = current.and(pending) { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 accounts::sign_in::gateway_down(self);
                 self.messaging.shutdown();
@@ -2357,7 +2342,8 @@ impl Mercury {
                 if switch { self.refresh_gateway_route(); teams::clear(self); }
                 else if disconnecting { teams::clear(self); }
                 for path in purge {
-                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
+                    self.draft_outbox.retire_under(&path);
+                    if let Err(error) = remote::remove_cache(&path) { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
                 }
                 return connection;
             }

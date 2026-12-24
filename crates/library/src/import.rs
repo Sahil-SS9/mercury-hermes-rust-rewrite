@@ -101,6 +101,25 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// A bounded summary for large selections. Repeated conversion warnings appear once.
+#[derive(Clone, Default, Serialize)]
+pub struct BatchImportReport {
+    pub imported: usize,
+    pub already_imported: usize,
+    pub failed: usize,
+    pub first_failure: Option<String>,
+    pub warnings: BTreeSet<String>,
+}
+
+enum ImportMode<'a> {
+    Single,
+    Batch,
+    Profile {
+        attachments: &'a BTreeMap<String, String>,
+        remap_existing: bool,
+    },
+}
+
 /// A manual, immutable snapshot of one user-selected upstream `state.db`.
 ///
 /// Opening this handle neither discovers nor automatically imports conversations.
@@ -155,6 +174,19 @@ impl UpstreamHistory {
 
     pub fn database(&self) -> &Path {
         &self.database
+    }
+
+    /// Files to protect before opening an import destination. A committed chat
+    /// may still live only in the WAL. Use the same resolved path as the snapshot.
+    pub fn source_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = vec![self.database.clone()];
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = sidecar(&self.database, suffix);
+            if path.try_exists()? {
+                files.push(path);
+            }
+        }
+        Ok(files)
     }
 
     /// All physical session rows, newest first. Compression segments are combined
@@ -366,17 +398,45 @@ impl Library {
         id: &str,
         project_id: Option<&str>,
     ) -> Result<ImportReport> {
-        self.import_upstream_with_attachments(source, id, project_id, None, false).map(|(report, _)| report)
+        self.copy_upstream(source, id, project_id, ImportMode::Single).map(|(report, _)| report)
     }
 
-    fn import_upstream_with_attachments(
+    /// Copy selected conversation tips from one snapshot, without changing the active chat.
+    /// Each copy commits independently so a bad transcript cannot block the remaining chats.
+    pub fn import_upstream_batch<'a>(
+        &self,
+        source: &UpstreamHistory,
+        tips: impl IntoIterator<Item = &'a str>,
+        project_id: Option<&str>,
+    ) -> BatchImportReport {
+        let mut batch = BatchImportReport::default();
+        for id in tips {
+            match self.copy_upstream(source, id, project_id, ImportMode::Batch) {
+                Ok((report, _)) if report.already_imported => batch.already_imported += 1,
+                Ok((report, _)) => {
+                    batch.imported += 1;
+                    batch.warnings.extend(report.warnings);
+                }
+                Err(error) => {
+                    batch.failed += 1;
+                    batch.first_failure.get_or_insert_with(|| format!("{id}: {error:#}"));
+                }
+            }
+        }
+        batch
+    }
+
+    fn copy_upstream(
         &self,
         source: &UpstreamHistory,
         id: &str,
         project_id: Option<&str>,
-        attachment_plan: Option<&BTreeMap<String, String>>,
-        remap_existing: bool,
+        mode: ImportMode<'_>,
     ) -> Result<(ImportReport, HashSet<String>)> {
+        let (attachment_plan, remap_existing) = match mode {
+            ImportMode::Profile { attachments, remap_existing } => (Some(attachments), remap_existing),
+            _ => (None, false),
+        };
         let archive = source.read_session(id)?;
         let (mut history, imported_messages, mut warnings) = convert_history(&archive);
         let title = archive
@@ -446,8 +506,10 @@ impl Library {
                 mercury_engine::create_conversation(&directory, &history)?;
                 // Publication and cancellation of cleanup are one catalog transaction.
                 catalog.pending_import = None;
-                catalog.active_session = Some(record.id.clone());
-                catalog.selected_project = record.project_id.clone();
+                if !matches!(mode, ImportMode::Batch) {
+                    catalog.active_session = Some(record.id.clone());
+                    catalog.selected_project = record.project_id.clone();
+                }
                 let report = ImportReport {
                     session: self.summary(&record), imported_messages, archive_path, already_imported: false, warnings,
                 };

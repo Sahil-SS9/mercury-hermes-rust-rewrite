@@ -22,7 +22,8 @@ withdrew and the ones that do not run on this system.
 
 ## Exact contract
 
-The asset and the cache hold the same nine-column table, one row per entry:
+The current cache stores ten columns per entry. The bundled snapshot and older
+nine-column caches omit the final `default` flag, which Mercury reads as false.
 
 | Column | Meaning |
 | --- | --- |
@@ -31,11 +32,19 @@ The asset and the cache hold the same nine-column table, one row per entry:
 | 4 `title` | The human name; the publisher leaves it empty when the ID is the name. |
 | 5 `repo`, 6 `sha`, 7 `subdir` | The install pin: an `https://` Git URL, a 40-hex commit, and the folder inside the clone. |
 | 8 `platforms` | The systems the plugin supports; missing, null or `[]` runs anywhere. |
+| 9 `default` | Whether the entry is a catalog default (`default: true` on an official or verified tier). |
 
 A row is kept only when `valid_name` accepts the ID (at most 64 characters of `a-z 0-9 - . _`, no
 `--`, no `..`, starting alphanumeric) and `PluginSource::from_catalog` accepts the pin. A value in
 `platforms` that is not text is kept as `unrecognized`, so a malformed restriction stays a
 restriction instead of reading as "runs anywhere".
+
+The plugin page hides an installed catalog default from its Market grid, as the Desktop Market
+does, while the **Installed only** view keeps its toggle, remove control and update badge; removing
+the plugin makes its card discoverable again. The gateway's `plugins.manage` hub rows carry the same
+flag as `catalog_default`, false for an installed plugin whose name is not a default catalog entry.
+Category counts follow the current view. If hiding a default removes the selected category,
+the Market shows **All categories** until that category is available again or you pick another one.
 
 The published catalog's `removed` list becomes the profile's withdrawal list. A withdrawal is
 reported for an installed plugin and is never applied to a plugin that is not installed; an installed
@@ -73,11 +82,13 @@ Four entries were reviewed against the package at their pin:
 | Difference | Why it is deliberate |
 | --- | --- |
 | The snapshot adds 117 entries where the audit of `5bf79414f6` counted 107 | It follows the published catalog, which kept moving after the audited commit, so offline and live agree and the first refresh has nothing to move. |
-| `tier`, `requires_hermes`, `image`, `screenshots`, `version` and the capability lists are not rows | Mercury installs from a pin and shows what the card needs. The publisher omits default `tier`/`category` values from the payload, so those columns stay empty for newer entries rather than being invented. |
+| `tier`, `requires_hermes`, `image`, `screenshots`, `version` and the capability lists are not rows | Mercury installs from a pin and shows what the card needs. The publisher omits default `tier`/`category` values from the payload, so those columns stay empty for newer entries rather than being invented. `tier` is read only to admit a `default: true` official or verified entry. |
+| A version-gated `default: ">=X"` spec is not a default | Mercury carries no Hermes release number to compare, so it reads only `default: true`, as cores before the spec form do. Skipping a default leaves discovery unfiltered rather than hiding an entry. |
 | A manifest's file name is not a plugin ID | The published catalog keys entries by `name`; two files say otherwise. Matching on the file name would silently drop both plugins. |
 | The ten delisted entries, like `hermes-kame-provider` before them, disappear without a withdrawal notice | Upstream removed the manifests instead of listing them in `removed.yaml`. Mercury can only report what the catalog marks, so the entries stop being offered and an installed copy keeps running at its pin with its data. |
 | A catalog entry that moves repository or folder is not migrated automatically | An update only ever re-pins inside the source a person reviewed. `pending` skips a row whose repository or folder differs, matching the installer's refusal, so the user reviews the new source and reinstalls. |
 | The snapshot keeps other systems' plugins | It serves a fresh profile on Linux, macOS and Windows; the platform filter is applied when rows are read (`Row::runs_here`), not when the asset is written. |
+| The bundled snapshot predates the default column | Its rows carry `default: false` until the next live refresh records the published flag; the snapshot asset is unchanged. |
 
 ## Regenerating the snapshot
 
@@ -102,12 +113,22 @@ checkpoint in the table above.
 
 - A fetched catalog that does not parse leaves the cached copy and the pins in place and reports
   `catalog_error`; nothing is installed from a catalog that failed to read.
-- An unchanged catalog costs one conditional request: the stored `etag` is sent and a `304` keeps the
-  cache.
+- Mercury sends the stored `etag` only when every cached row has platform data
+  and a boolean default flag. A `304` then keeps the cache.
+- With a nine-column cache, the plugin page still shows installed entries even
+  if the bundled snapshot lacks them. Refresh requests the full catalog until
+  one succeeds. A cache without platform data falls back to the bundled snapshot.
 - An empty catalog is rejected rather than stored, because it would hide every plugin.
 - A failed update leaves the existing installation in place and does not stop the plugins after it.
 
 ## Tests that guard it
+
+`crates/engine/src/plugins/updates.rs` tests the published catalog default flag: only `official`
+and `verified` entries marked `default: true` are defaults, the flag survives the cache round trip,
+and a failed refresh leaves a plugin found only in a nine-column cache visible
+so the user can still disable and remove it. The desktop test
+`an_installed_catalog_default_leaves_the_market_but_keeps_its_installed_controls` and the gateway
+test `a_hub_row_reports_whether_its_catalog_entry_is_a_default` guard the surfaces.
 
 `crates/engine/src/plugins/updates/catalog_tests.rs` exercises the slate offline: the row count and
 the official, added, withdrawn and cross-platform entries; canonical IDs that differ from their

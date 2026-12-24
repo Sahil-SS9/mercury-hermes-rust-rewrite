@@ -1333,9 +1333,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -5545,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-a2a-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "a2a-lf",
  "anyhow",
@@ -5564,7 +5564,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-acp-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-launcher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "mercury-cliproxyapi-plugin",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5624,7 +5624,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5634,7 +5634,7 @@ dependencies = [
  "block2 0.6.2",
  "cap-std",
  "chrono",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "cpal",
  "directories",
  "dispatch",
@@ -5693,7 +5693,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-discord-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5723,7 +5723,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-document-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -5732,7 +5732,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5780,7 +5780,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5817,7 +5817,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5845,6 +5845,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "same-file",
  "scrypt",
  "serde",
  "serde_json",
@@ -5863,7 +5864,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-kanban-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "mercury-gateway-core",
@@ -5877,7 +5878,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-library"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5899,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-moa-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5913,7 +5914,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-native-speech"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5926,7 +5927,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-onboarding-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5935,7 +5936,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-openai-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5952,15 +5953,15 @@ dependencies = [
 
 [[package]]
 name = "mercury-optimization-plugin"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "mercury-pdf-plugin"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "mercury-python-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "pyo3",
@@ -5971,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-reliquary-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5990,7 +5991,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-signal-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mercury-gateway-core",
  "serde_json",
@@ -5999,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-slack-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6022,7 +6023,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-teams-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "reliquary-governance",
@@ -6031,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fs2",
  "futures-util",
@@ -6049,7 +6050,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6071,7 +6072,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-timeline-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6079,7 +6080,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-video-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "image",
@@ -6090,7 +6091,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-warlock-tools"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "process-wrap",
@@ -6103,7 +6104,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-whatsapp-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -8899,9 +8900,9 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "reqwest"
-version = "0.12.23"
+version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d429f34c8092b2d42c7c93cec323bb4adeb7c67698f70839adec842ec10c7ceb"
+checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -9027,9 +9028,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.13.0"
+version = "3.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
+checksum = "1bc956cc52c2f4e749a22e0f8f88749ced0622a9743ea897dedc1ecf182c5036"
 dependencies = [
  "futures",
  "indexmap",
@@ -9042,7 +9043,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -9197,9 +9198,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
  "ring",
@@ -10492,9 +10493,9 @@ dependencies = [
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
@@ -10780,9 +10781,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -10792,7 +10793,7 @@ dependencies = [
  "socket2 0.6.5",
  "tokio-macros",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

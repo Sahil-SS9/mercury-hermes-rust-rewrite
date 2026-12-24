@@ -1907,52 +1907,66 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     }
     content.into()
 }
-pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
+pub(super) fn endpoint_row<'a>(app: &'a Mercury, endpoint: &'a EndpointProfile) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
+    row![
+        button(
+            column![
+                text(&endpoint.name).size(13),
+                text(&endpoint.base_url).size(11).color(p.muted)
+            ]
+            .spacing(4)
+        )
+        .on_press_maybe(
+            (!app.running)
+                .then_some(Message::Models(Action::UseEndpoint(endpoint.id.clone())))
+        )
+        .padding([8, 0])
+        .width(Fill)
+        .style(button::text),
+        text(
+            // What is known about the row without asking the server: whether it is
+            // the endpoint in use, and whether a key is stored for it.
+            if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
+                tr("In use")
+            } else if endpoint.has_key {
+                tr("Key saved")
+            } else {
+                tr("No key")
+            }
+        )
+        .size(11)
+        .color(p.muted),
+        button(text(tr("Remove")).size(11))
+            .on_press_maybe((!app.running).then_some(Message::Models(
+                Action::RemoveEndpoint(endpoint.id.clone())
+            )))
+            .padding(6)
+            .style(button::text)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
     let mut list = column![].spacing(8);
     for endpoint in &app.models.endpoints {
-        list =
-            list.push(
-                row![
-                    button(
-                        column![
-                            text(&endpoint.name).size(13),
-                            text(&endpoint.base_url).size(11).color(p.muted)
-                        ]
-                        .spacing(4)
-                    )
-                    .on_press_maybe(
-                        (!app.running)
-                            .then_some(Message::Models(Action::UseEndpoint(endpoint.id.clone())))
-                    )
-                    .padding([8, 0])
-                    .width(Fill)
-                    .style(button::text),
-                    text(
-                        // What is known about the row without asking the server: whether it is
-                        // the endpoint in use, and whether a key is stored for it.
-                        if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
-                            tr("In use")
-                        } else if endpoint.has_key {
-                            tr("Key saved")
-                        } else {
-                            tr("No key")
-                        }
-                    )
-                    .size(11)
-                    .color(p.muted),
-                    button(text(tr("Remove")).size(11))
-                        .on_press_maybe((!app.running).then_some(Message::Models(
-                            Action::RemoveEndpoint(endpoint.id.clone())
-                        )))
-                        .padding(6)
-                        .style(button::text)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+        list = list.push(endpoint_row(app, endpoint));
     }
     list.into()
+}
+pub(super) fn unselected_endpoint_rows(app: &Mercury) -> Element<'_, Message> {
+    let mut list = column![].spacing(8);
+    for endpoint in &app.models.endpoints {
+        if app.models.selected_endpoint.as_deref() != Some(endpoint.id.as_str()) {
+            list = list.push(endpoint_row(app, endpoint));
+        }
+    }
+    list.into()
+}
+pub(super) fn selected_endpoint_profile(app: &Mercury) -> Option<&EndpointProfile> {
+    let selected = app.models.selected_endpoint.as_deref()?;
+    app.models.endpoints.iter().find(|endpoint| endpoint.id == selected)
 }
 pub(super) fn provider_label(app: &Mercury) -> &str {
     app.models

@@ -18,7 +18,7 @@ mod storage;
 
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
-    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
+    BatchImportReport, ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };
 pub use branches::BranchOrigin;
 pub use catalog_snapshot::CatalogSnapshot;
@@ -294,7 +294,13 @@ impl Library {
         }
         if existing.as_os_str().is_empty() { return Ok(path.to_owned()) }
         let mut resolved = fs::canonicalize(existing).context("Could not resolve the native library directory")?;
-        if let Ok(tail) = path.strip_prefix(existing) { resolved.push(tail); }
+        // Pushing an empty tail adds a separator. A ready named home skips the
+        // second canonicalization, so that would change its byte-based scope.
+        if let Ok(tail) = path.strip_prefix(existing)
+            && !tail.as_os_str().is_empty()
+        {
+            resolved.push(tail);
+        }
         Ok(resolved)
     }
 

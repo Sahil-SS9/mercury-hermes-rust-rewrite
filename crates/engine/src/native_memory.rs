@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 #[path = "native_memory_context.rs"]
 mod context;
 pub use context::{ContextHandoff, ContextProjection};
-pub(crate) use context::{attach_context, memory_notice, settle_context};
+pub(crate) use context::{attach_context, memory_notice, request_tools, settle_context};
 
 /// Implemented by the host for one admitted turn and its frozen owner binding.
 /// A preview does not acknowledge external consumption or reinforce Freshness.

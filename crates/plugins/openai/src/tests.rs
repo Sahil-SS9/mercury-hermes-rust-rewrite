@@ -247,9 +247,7 @@ fn validates_continuation_header() {
             .is_some_and(|id| id == limit)
     );
     for bad in ["../escape", "a/b", "a\\b", ".", "..", &"s".repeat(257)] {
-        let error = continuation_session(&headers(bad))
-            .err()
-            .expect("invalid session");
+        let error = continuation_session(&headers(bad)).expect_err("invalid session");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 }
@@ -268,7 +266,7 @@ fn idempotency_keys_are_trimmed_and_bounded_graphic_ascii() {
             .is_some_and(|key| key == limit)
     );
     for invalid in ["", "   ", "a b", "a\tb", &"k".repeat(129)] {
-        let error = parse(invalid).err().expect("invalid key");
+        let error = parse(invalid).expect_err("invalid key");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.param.as_deref(), Some("Idempotency-Key"));
     }
@@ -309,7 +307,7 @@ async fn json_extraction_preserves_size_media_type_and_syntax_errors() {
             .body(Body::from(body))
             .unwrap();
         let extracted = Json::<Value>::from_request(request, &()).await;
-        let error = completion_body(extracted).err().expect("rejected body");
+        let error = completion_body(extracted).expect_err("rejected body");
         assert_eq!(error.status, status);
         assert_eq!(error.err_type, "invalid_request_error");
         assert_eq!(error.code.as_deref(), Some(code));
@@ -391,4 +389,45 @@ fn routing_headers_must_be_unambiguous() {
     }
     assert!(continuation_session(&headers).is_err());
     assert!(completion_request_key(&headers).is_err());
+}
+
+#[test]
+fn chat_result_keeps_partial_output_and_reports_an_empty_failed_turn() {
+    let receipt = json!({"run_id":"r"});
+    let partial = chat_result(&receipt, &json!({"status":"failed","text":"part"})).unwrap();
+    assert_eq!(partial["choices"][0]["message"]["content"], "part");
+    assert_eq!(partial["choices"][0]["finish_reason"], "length");
+    assert!(partial.get("usage").is_none());
+    let done = chat_result(
+        &receipt,
+        &json!({"status":"completed","text":"","usage":{"total_tokens":4}}),
+    )
+    .unwrap();
+    assert_eq!(done["choices"][0]["finish_reason"], "stop");
+    assert_eq!(done["usage"]["total_tokens"], 4);
+    let err = chat_result(&receipt, &json!({"status":"failed","text":""})).unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.code.as_deref(), Some("agent_incomplete"));
+}
+
+#[test]
+fn only_boolean_usage_is_accepted_in_stream_options() {
+    let validate = |body: Value| request::validate_completion_options(body.as_object().unwrap());
+    for options in [
+        json!({}),
+        json!({"include_usage":true}),
+        json!({"include_usage":false}),
+        Value::Null,
+    ] {
+        assert!(validate(json!({"stream":true,"stream_options":options})).unwrap());
+    }
+    assert!(!validate(json!({"stream_options":null})).unwrap());
+    for options in [
+        json!({"unknown":false}),
+        json!({"include_usage":"yes"}),
+        json!([]),
+    ] {
+        let err = validate(json!({"stream":true,"stream_options":options})).unwrap_err();
+        assert_eq!(err.param.as_deref(), Some("stream_options"));
+    }
 }

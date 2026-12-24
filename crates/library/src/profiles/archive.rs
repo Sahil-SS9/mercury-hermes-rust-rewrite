@@ -12,6 +12,44 @@ use std::{
 
 const WORKSPACES: &str = "profile-export-workspaces";
 
+fn desktop_state(name: &std::ffi::OsStr) -> bool {
+    [
+        "mercury-handoffs",
+        "mercury-handoff.lock",
+        "desktop-running.json",
+        "desktop-recovery.json",
+    ]
+    .iter()
+    .any(|local| name.eq_ignore_ascii_case(local))
+}
+
+/// Mirror the profile registries visited during restore. Never drop a project
+/// file just because it shares a name with a desktop file.
+pub(super) fn desktop_entry(member: &Path) -> bool {
+    fn profile_root(path: &Path) -> bool {
+        path.as_os_str().is_empty()
+            || (mercury_engine::profile_home::is_named_home(path)
+                && path.ancestors().nth(2).is_some_and(profile_root))
+    }
+    member.file_name().is_some_and(desktop_state) && member.parent().is_some_and(profile_root)
+}
+
+/// Old archives may carry links queued before the backup was made.
+pub(super) fn remove_device_state(home: &Path, top_level: bool) -> Result<()> {
+    for entry in fs::read_dir(home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if desktop_state(&name) || (top_level && super::is_migration_store(&name)) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run after link checks, before publishing. Only follow profile registries,
 /// never a workspace that happens to contain an identity file.
 pub(super) fn renew_nested_identities(home: &Path) -> Result<()> {
@@ -25,6 +63,7 @@ pub(super) fn renew_nested_identities(home: &Path) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() && is_named_home(&path) {
+            remove_device_state(&path, false)?;
             // Legacy bots get their first ID only after the roster and ownership checks.
             if path.join(IDENTITY_FILE).try_exists()? { write_identity(&path)?; }
             renew_nested_identities(&path)?;
@@ -469,6 +508,82 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(evidence.records.is_empty(), "stale evidence is replaced");
+        }
+    }
+
+    #[test]
+    fn desktop_handoffs_stay_on_the_device_that_received_them() {
+        use std::process::Command;
+        let source = tempfile::tempdir().unwrap();
+        let receiver = tempfile::tempdir().unwrap();
+        let library = Library::open(source.path()).unwrap();
+        let profile = library.create_profile("work").unwrap().path;
+        let files = [
+            "mercury-handoffs/link.uri",
+            "mercury-handoffs/pending.tmp",
+            "mercury-handoff.lock",
+            "desktop-running.json",
+            "desktop-recovery.json",
+        ];
+        let nested = "profiles/bot/profiles/child";
+        let user_folder = "project/profiles/example";
+        for name in files {
+            for root in [profile.clone(), profile.join(nested), profile.join(user_folder)] {
+                let file = root.join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, name).unwrap();
+            }
+        }
+        let archive = source.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        let output = Command::new("tar")
+            .arg("-tzf")
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        for file in files {
+            assert!(
+                !listing.lines().any(|line| line == format!("work/{file}")),
+                "{file}"
+            );
+            assert!(
+                !listing.lines().any(|line| line == format!("work/{nested}/{file}")),
+                "{nested}/{file}"
+            );
+            assert!(
+                listing
+                    .lines()
+                    .any(|line| line == format!("work/{user_folder}/{file}"))
+            );
+        }
+
+        // A profile saved by an older writer can still contain pending links.
+        let old = source.path().join("old.tar.gz");
+        assert!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&old)
+                .arg("-C")
+                .arg(library.profiles_dir())
+                .arg("work")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let other = Library::open(receiver.path()).unwrap();
+        other.import_profile(&old).unwrap();
+        let restored = other.profile_path("work").unwrap();
+        for file in files {
+            assert!(profile.join(file).is_file());
+            assert!(profile.join(nested).join(file).is_file());
+            assert!(!restored.join(file).exists());
+            assert!(!restored.join(nested).join(file).exists());
+            assert_eq!(
+                fs::read_to_string(restored.join(user_folder).join(file)).unwrap(),
+                file
+            );
         }
     }
 }

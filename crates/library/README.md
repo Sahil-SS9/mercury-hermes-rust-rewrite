@@ -67,7 +67,11 @@ The engine stores the conversation's prompt snapshots in a private table keyed b
 
 Native admission receipts can retain the saved endpoint scope and model options for queued execution and background memory processing. Completed receipts can report the effective provider route. These records store route identifiers and scope checks alongside the transcript.
 
+A named-profile archive stores file modification times to whole seconds, including times before 1970. If the filesystem reports an invalid timestamp, the archive uses the Unix epoch for that entry and keeps its contents. Other I/O errors still stop the export.
+
 A named-profile archive records which private workspace belongs to each session. Importing the profile in a different data directory restores those paths into the imported copy, even when the original is still present. A working directory selected outside that session keeps its saved path. Archives created before this ownership record use the existing path recovery rules.
+
+Pending desktop links, the handoff lock and desktop recovery records stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
 
 Earlier versions kept a `conversation.json` per chat, `library.json` and `cron/jobs.json`. A chat
 moves when its owner next opens it, the catalog when the library opens, and routines at their next
@@ -180,6 +184,13 @@ IDs of its own compression segments. An imported chat keeps the source start
 time and latest activity when dated. The archive records the import time
 separately. A worker's later messages cannot move its parent up the list.
 
+For a batch, pass the last ID of each selected chain from `UpstreamHistory::conversations()`
+to `Library::import_upstream_batch` with the same snapshot and an optional project ID.
+Each conversation commits separately. The active chat and selected project stay unchanged.
+`BatchImportReport` counts new copies, existing copies and failures, records the first
+failure and lists each conversion warning once. Retrying keeps existing chats in their
+original projects.
+
 Preview, search and import use the original `created_source` when available,
 even when a worker was relabelled as a chat. An explicit `_chat_adopted`
 marker lets the adopted segment continue a chat. Its new workers remain
@@ -196,6 +207,12 @@ mtime and inode are checked across the copy; changing sources are retried three
 times. Active rollback journals are rejected. SQLite opens only the disposable
 snapshot in read-only/query-only mode with trusted schema disabled. The source
 database, WAL, and shared-memory file are not written or migrated.
+
+Before opening the destination, the import CLI checks every file returned by
+`UpstreamHistory::source_files` against the existing files in
+`mercury_engine::db::LIVE_DATABASE_FILES`. This protects the main file, WAL,
+shared memory and rollback journal from aliases at the destination, even when
+the destination has no main database yet.
 
 The native copy supports text conversation and recorded tool transcripts.
 Every selected lineage row, including inactive messages, multimodal JSON,

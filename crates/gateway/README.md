@@ -63,6 +63,10 @@ mercury-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
 
 Status reports private readiness and any storage, configuration, disk or messaging conditions that need attention. The profile's `/health` reports `ready`, `draining` or `degraded`. A ready profile returns HTTP 200. Draining and degraded profiles return HTTP 503.
 
+When a streamed reply fails to commit, the affected owner reports `degraded` even if the profile database is still readable. The private status groups unsaved replies by storage cause. It omits chat identifiers, prompts, reply text and database errors. Other chats can keep running. Inspect pending work in the affected chat before retrying because a tool may already have run.
+
+The warning clears after the last affected chat for that cause is durably resolved or deleted. A replacement owner starts with fresh health observations and still reconciles interrupted work from the saved receipts. A delayed catalog update alone leaves the reply saved.
+
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
 ### Chat and administration from a terminal
@@ -147,6 +151,21 @@ To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
 
+### Import local session history
+
+Use the [local importer](src/owner/cli/import_sessions.rs) to copy all conversations from a selected history file. Both launchers run it without starting a gateway or contacting a model.
+
+```sh
+mercury-gateway import-sessions --all "/path/to/state.db" --data-dir "/path/to/mercury-profile" --json
+mercury gateway import-sessions --all "/path/to/state.db" --project PROJECT_ID
+```
+
+Omit `--data-dir` to use the current local profile. New copies go into the specified existing project or into chats without a workspace. The command leaves existing copies and the active chat alone. See the [snapshot and conversion limits](../library/README.md#manual-hermes-import).
+
+Keep the source and its SQLite sidecars (`-wal`, `-shm`, `-journal`) separate from the destination profile’s `mercury.db`, its sidecars and its setup lock (`.setup`). The importer checks file identities before opening the destination, including hard links and other aliases. This protects committed conversations that exist only in the source WAL. A separate file such as `mercury.db-wal.backup` is safe to select. If a destination folder does not exist yet, give its direct path without `..`.
+
+With `--json` a completed batch prints `imported`, `already_imported`, `failed`, `first_failure` and `warnings`. Any failed conversation makes the command exit nonzero after printing the report. Fix the source or destination problem and repeat the command to retry. An unreadable database fails before the batch begins.
+
 ### Install and update a profile distribution
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
@@ -198,7 +217,7 @@ A direct local profile owner can create a hidden Mobile chat with both `hidden` 
 
 ### Published gateway
 
-After browser sign-in, the gateway lists the current profile’s active conversations. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session. The page uses the existing session and history endpoints under the configured mount prefix. With full-profile access, choose **New conversation** or open an existing chat and send a text message. The page streams replies and tool previews, shows the final run receipt and reloads saved history. It reconnects to the admitted run after an interruption. For an unconfirmed send, **Retry** uses the same submission ID while the text is unchanged. Editing it starts a new submission. Drafts survive switching conversations and refreshing the list in the same page. Reloading the page clears them. Respond to approval and clarification requests in Desktop.
+After browser sign-in, the gateway shows the profiles listed by `/api/profiles` to confirmed full-profile accounts and waits for that initial choice (or its unavailable fallback) before listing or accepting chat input; it then lists the current profile’s active conversations. Choose a profile from that list (a published standalone listener serves its configured profile); later requests carry that `profile` parameter. Drafts and staged attachments are kept per profile and conversation; a draft and active run created during the unavailable-profile fallback adopt the confirmed default profile when the list recovers, including event and reconnect guards. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session, clears the page's loaded content and revokes its tickets. The page uses the existing session and history endpoints under the configured mount prefix. With full-profile access, choose **New conversation** or open an existing chat and send a text message or attach files. **Attach file** uploads each chosen file to `/api/chat/file-upload`, stages it in the conversation with `file.attach` over a one-use WebSocket ticket, and submits the staged path with the turn. The page streams replies and tool previews, shows the final run receipt and reloads saved history. It reconnects to the admitted run after an interruption. For an unconfirmed send, **Retry** uses the same submission ID while the text and staged attachments are unchanged. Editing the text or replacing an attachment starts a new submission. Drafts survive switching conversations and refreshing the list in the same page. Reloading the page clears them. When a turn requests approval or a clarification, the page shows the tool name, command or question and settles it with **Approve once**, **Deny** or **Answer** through the run's admission; a signed-in account that is refused for that approval sees the refusal instead.
 
 An enrolled profile owner can also [create a prompt routine for the Inbox](#profile-inbox-consumer-contract) in the browser. Use Desktop to change, pause or delete a routine.
 
@@ -230,7 +249,7 @@ Stock Hermes Desktop's **Session token** mode can connect to the configured publ
 
 A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
 
-### Optional inbound Chat Completions
+### Optional inbound Chat Completions and Responses
 
 The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). Build the executable with the `openai-server` feature, then pass `--openai-server` as the first listener argument for the selected profile. Both steps are required. Outbound model calls and native clients work independently.
 
@@ -238,7 +257,9 @@ The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/
 cargo run --locked -p mercury-gateway --features openai-server --bin mercury-gateway -- --openai-server --host 127.0.0.1 --data-dir /path/to/profile
 ```
 
-The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can start these unattended turns. The plugin translates the request and formats the response.
+The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can use these routes. The plugin maps Chat Completions and Responses to native admissions and observes their receipts. A dropped stream leaves the turn running. Keep the same `Idempotency-Key` when retrying.
+
+Foreground calls run unattended. A Responses request with `background: true` may wait for a native tool approval. Use the session and admission in the response’s `mercury` field with the [HTTP runs](#http-runs) routes below. Only the owner can resolve a current request for its execution generation. The compatibility routes accept no approval or tool result from the client.
 
 ### HTTP runs
 
@@ -263,6 +284,8 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 2. To continue, include the returned `session_id` in a fresh submission. Use `"queued":true` to wait behind an active turn. Create an empty session with `POST /api/sessions` and `{}` or `{"title":"Planning"}`. This operation also accepts a retry key. Use `GET /api/sessions/{id}` to reopen the metadata and the existing `/messages` endpoint for history. Public run submissions and metadata reads require a session created by that API identity. To work with a Desktop conversation, use the native session routes above. Caller-supplied history, instructions and provider overrides are unsupported.
 3. Poll `GET /v1/runs/{run_id}` for the receipt, pending controls, output and error. To stream, use `GET /v1/runs/{run_id}/events` or append `/events` to the native run URL. Each server-sent event has a type, JSON data and an opaque ID. Save the ID after processing the event and reconnect with that value in `Last-Event-ID` or the `cursor` query parameter. A cursor belongs to one run. A replay gap produces `run.snapshot` with the active messages and pending controls. Tool arguments and result text in that snapshot use the same credential redaction and 500-character previews as live tool events. Call IDs, ordinary assistant text and pending controls remain available. Replace the local view before continuing. A settled run ends with the same receipt as polling, even after owner restart. Reconnecting with the final ID returns HTTP 204.
 4. Send `POST /v1/runs/{run_id}/approval` with the offered prompt ID as `request_id`, its `execution_generation` and `choice` of `once` or `deny`. Send `POST /v1/runs/{run_id}/clarify` with the current `request_id`, generation and `answer`. On HTTP 409 refresh the controls before acting. Use `POST /v1/runs/{run_id}/stop` or append `/stop` to the native run URL to cancel only that admission. Poll until settled. A stopped active turn can finish as interrupted. A cancelled queued turn never starts.
+
+Treat `run_id` and event cursors as opaque. The profile scope in a new handle uses a digest so a run URL does not contain the local profile path. A saved run URL, retry key or event cursor from an earlier release still resolves on the original profile. Save the new handle and cursor from the response. Older links may reveal a local path when decoded, so keep them out of shared logs.
 
 #### Discovery and scheduled jobs
 
@@ -489,7 +512,7 @@ claim.
 | `ping`, `gateway.ping` | Liveness; the first-party heartbeat returns `{"ok":true}`. |
 | `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Private owners can advertise [client MCP](#scope-of-client-tools) through `gateway.capabilities`. Generic server requests and batch clarify remain disabled. |
 | `client.hello` | Canonical resumed-handshake answer in one `SessionResumedResult`: `capabilities_result` mirrors `client.capabilities`, `skin_etag` is empty (no skin engine), and `per_session_replay` carries one real replay window per live watermarked session, with stale-epoch, foreign-profile, and non-live sessions marked `snapshot_required` and no session opened as a side effect. If the combined replay would exceed 2 MiB, later windows require a snapshot. `open_requests` is omitted rather than claimed empty: approvals and clarifications travel as events, not server-to-client requests, so no such producer exists. Capabilities claims are shape-judged but not retained. Scoped and member peers only receive rows for sessions they may view. |
-| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A retry whose request changed keeps the `request_conflict` code and names the changed fields in sorted order, in its message and in `data.fields`; names only, never values. |
+| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`. The `source` and `cols` fields are presentation metadata. The source defaults to `gui`. The aliases `desktop` and `webui` resolve to `gui` for new sessions and retries, including retries of older saved requests. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A changed request returns `request_conflict` and lists the changed field names in sorted order in its message and `data.fields`. Values stay private. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope. Request `scope: "stored"` for saved sessions. Canonical replies include the serving gateway's `profile_name` for display. Clients must retain the originating connection to distinguish machines sharing a profile name. Hidden chats are left out unless `include_hidden: true` or an exact `title` is given. List rows carry `hidden`. |
 | `session.branch_stored`, `session.set_hidden`, `session.save` | Verbs for stored (persisted) sessions. `session.branch_stored` takes `parent_session_id` and branches the whole stored parent without returning the transcript (an optional `cwd` re-homes the child). `session.set_hidden` takes a boolean `hidden` plus `session_id` or `session_key` (a stored id or exact title also resolves) and sets the flag across the branch lineage; hidden chats leave the default `session.list` unless `include_hidden` is set or an exact `title` is requested, and list rows carry `hidden`. `session.save` atomically writes a new `session.export` JSON document without replacing an earlier export under `<profile>/sessions/saved/` and returns its `file` path. The private local client can use all three. Members need access to the target and permission for the operation. Hiding a lineage requires archive permission on every affected conversation. |
@@ -853,7 +876,7 @@ Successful reads of a managed skill through either `skill_view` or `skill_manage
 
 Profile imports stage enabled guides for review in the destination profile. Desktop labels the proposal **Profile import**. The private `skill.review.get` response and the approved managed skill identify the origin as `profile_import`. Approval records the destination's copy. Later edits and reviewed rollbacks preserve that origin. Older records keep their recorded attribution.
 
-The preview identifies disabled guides that stay at the source. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
+The preview identifies disabled guides that stay at the source. The last folder name becomes the managed skill name. When two or more enabled folders would create the same name, the preview skips every conflicting folder. Rename or disable the other copies in the source profile, then preview again. A linked file or folder inside a guide blocks staging of that guide so the operator can replace it with ordinary files before review. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
@@ -883,7 +906,7 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
 
-Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. When polling, Mercury holds that sender’s pending downloads in the topic until it processes a `/stop` from the same batch, even if a membership check takes longer than the album collection window. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
 
 ### Tools and approvals
 
@@ -1004,6 +1027,8 @@ The gateway commits the turn and its pending capture together. Archive records t
 Set `memory_persistent_agent` to `true` in the trusted profile's `agent-settings.json` to enroll its registered General REL as a dedicated agent REL. The registration and owner ID survive profile rename, restart and model changes. A cloned profile receives a fresh registration and REL. New chats write their Archive and experience to that primary REL. Chats in a workspace also see its authorized project knowledge through a REL dependency. Use a new chat after enrolling an existing profile with historical project-routed chats.
 
 `memory_shared_phylactery` accepts the absolute path to an authorized shared PHY. Each profile independently registers the owner and uses ordinary grants under operation-scoped file leases. For persistent agents, `memory_shared_project_rels` maps the profile's workspace IDs to absolute paths of read-only shared project RELs. Context and ordinary recall keep each project's owner-qualified evidence. Without a workspace selection, recall uses the agent's primary REL and its active PHY.
+
+Changing the provider or a native sharing grant through Mercury advances the profile's memory revision. Both managed and legacy profiles use the same settings snapshot to select project owners and record the mounted revision. An outstanding recall or Ego request rechecks the saved settings before returning context. If the owner or revision changed, start a new request after the gateway reloads the profile. Choosing the previous provider or restoring a grant does not resume the old request.
 
 Enable **Reliquary Ego** in the persistent memory settings for a Reliquary profile. The profile gateway mounts that profile's active PHY with write authority and holds the Ego worker with the native memory mount. General and Embedding support automatic summary updates. Identity review and Pin controls also work when a summary route is unavailable.
 
