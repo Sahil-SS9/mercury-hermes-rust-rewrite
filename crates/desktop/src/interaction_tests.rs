@@ -79,14 +79,11 @@ impl Drop for Window {
 #[tokio::test]
 async fn an_archive_notice_restores_the_native_chat_without_replacing_the_new_draft() {
     if !in_isolated_profile() { return; }
-    let root = std::path::PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
     let config = mercury_engine::Config {
         base_url: "http://127.0.0.1:1/v1".into(), model: "archive-fixture".into(),
         api_key: String::new(), ..Default::default()
     };
-    Preferences::save(&config, None).unwrap();
-    let gateway = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
-    let _owner = gateway.start_profile(mercury_gateway::GatewayConfig::new(&root, config)).await.unwrap();
+    let (gateway, _owner) = start_local_profile(config).await;
     let mut window = Window::new();
     window.until(|app| app.chat.ready).await;
     let original = window.app.current.as_ref().unwrap().id.clone();
@@ -366,12 +363,11 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     a.dispatch(Message::Close);
     drop(a);
     b.until(|app| !app.approvals.is_empty()).await;
-    let prompt = &b.app.approvals[0];
-    b.dispatch(Message::Approve(
-        prompt.call.id.clone(),
-        prompt.generation,
-        true,
-    ));
+    b.dispatch(Message::OpenCommands);
+    b.dispatch(Message::Commands(commands::Message::Query("Allow once".into())));
+    assert_eq!(b.app.commands.selected_command(), Some(commands::Command::Decide(true)));
+    b.dispatch(Message::Commands(commands::Message::Activate));
+    assert!(!b.app.commands.is_open());
     b.until(|app| {
         !app.running
             && app.history.turns.last().is_some_and(|t| {
@@ -514,7 +510,7 @@ mod profile_environment;
 mod onboarding_guide_tests;
 #[path = "interaction_tests/isolation_tests.rs"]
 mod isolation;
-pub(crate) use isolation::{in_isolated_profile, in_profile_with, isolated_ui_test};
+pub(crate) use isolation::{in_isolated_profile, in_profile_with, isolated_ui_test, start_local_profile};
 
 /// Where the label of the control under the pointer `at` is drawn, in a window of size `window`.
 pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size, at: iced::Point) -> iced::Rectangle {
