@@ -2856,6 +2856,7 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
+                usage: None,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);

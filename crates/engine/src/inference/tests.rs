@@ -769,3 +769,41 @@ async fn a_meter_reads_anthropic_and_responses_replies() {
     }
     server.abort();
 }
+
+/// The Responses stream reports the bill on its closing event, also when that event is a refusal
+/// to finish.
+#[tokio::test]
+async fn a_meter_keeps_the_usage_of_a_responses_answer_that_was_cut_short() {
+    let router = Router::new().route("/v1/responses", post(|Json(body): Json<Value>| async move {
+        let used = json!({"input_tokens":9,"output_tokens":4});
+        let (kind, response) = match body["model"].as_str().unwrap() {
+            "cut" => ("response.incomplete", json!({"incomplete_details":{"reason":"max_output_tokens"},"usage":used})),
+            "cut-silent" => ("response.incomplete", json!({"incomplete_details":{"reason":"max_output_tokens"},"usage":null})),
+            "failed" => ("response.failed", json!({"error":{"code":"invalid_prompt","message":"refused"},"usage":used})),
+            "empty" => ("response.completed", json!({"output":[],"usage":used})),
+            _ => ("response.completed", json!({"usage":used})),
+        };
+        let mut events = String::new();
+        if body["model"] != "empty" {
+            events += &format!("data: {}\n\n", json!({"type":"response.output_text.delta","delta":"{\"ok\":true}"}));
+        }
+        events += &format!("data: {}\n\n", json!({"type":kind,"response":response}));
+        ([("content-type", "text/event-stream")], events)
+    }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let reported = Some(Usage { input: 9, output: 4, cache_read: 0, cache_write: 0 });
+    for (model, accepted, expected) in [
+        ("good", true, reported), ("cut", false, reported), ("cut-silent", false, None),
+        ("failed", false, reported), ("empty", false, reported),
+    ] {
+        let config = Config { base_url: format!("{base}/v1"), model: model.into(), api_key: "fixture".into(), ..Default::default() };
+        let route = ProviderRoute { wire: Some(crate::cliproxyapi::Wire::CodexResponses), ..ProviderRoute::new(config, None) };
+        let inference = CompletionInference::open_route(home.path(), &route, &InferenceTarget::Chat, None, None).await.unwrap();
+        let meter = Meter::default();
+        let result = inference.complete_json_metered("system", "input", "fixture", &json!({"type":"object"}), &meter).await;
+        assert_eq!(result.is_ok(), accepted, "{model}");
+        assert_eq!(meter.total(), expected, "{model}: counted once");
+    }
+    server.abort();
+}

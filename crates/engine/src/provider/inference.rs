@@ -1,5 +1,5 @@
 use super::{ModelResponse, Protocol, Provider, ProviderFailure, RequestFormat, Url, Value,
-    anthropic_body, json, provider_error, responses_body_aliased, retry_after, transient};
+    anthropic_body, failed_usage, json, provider_error, responses_body_aliased, retry_after, transient};
 use crate::usage::tokens::{Meter, Usage};
 use anyhow::{Context, Result, ensure};
 use reqwest::Response;
@@ -89,7 +89,7 @@ impl Provider {
                 let (output, _) = self.request_stream(&mut body, None, false, Some(INFERENCE_TIMEOUT), false, |delta| {
                     content.push_str(delta);
                     Ok(())
-                }).await?;
+                }).await.inspect_err(|error| meter.add(failed_usage(error)))?;
                 meter.add(output.usage);
                 ensure!(
                     output.calls.is_empty(),

@@ -36,9 +36,14 @@ pub struct Rates {
 }
 
 impl Rates {
+    /// Whether Mercury may maintain a cache at this price. Named gateways manage their own.
     pub(crate) fn matches(&self, config: &Config) -> bool {
-        config.kind == ProviderKind::Auto
-            && config.model.trim() == self.model
+        config.kind == ProviderKind::Auto && self.names(config)
+    }
+
+    /// Whether this entry prices exactly this endpoint and model.
+    pub(crate) fn names(&self, config: &Config) -> bool {
+        config.model.trim() == self.model
             && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
     }
 

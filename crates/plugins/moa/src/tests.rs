@@ -359,3 +359,67 @@ async fn cost_comes_only_from_the_profiles_own_rate_card() {
     assert_eq!(result.advisor_spend[1].cost_micros, None);
     assert_eq!(result.aggregator_spend.unwrap().cost_micros, None);
 }
+
+/// A Responses provider that stops at its output limit still reports, and bills, what it wrote.
+#[tokio::test]
+async fn a_member_cut_short_keeps_its_reported_usage_and_price() {
+    for (usage, tokens, cost) in [
+        (
+            json!({"input_tokens":9,"output_tokens":4}),
+            Some(Usage {
+                input: 9,
+                output: 4,
+                ..Default::default()
+            }),
+            Some(9 * 2 + 4 * 10),
+        ),
+        (Value::Null, None, None),
+    ] {
+        let event = json!({"type":"response.incomplete","response":{
+            "incomplete_details":{"reason":"max_output_tokens"},"usage":usage}});
+        let router = Router::new().route(
+            "/openai/v1/responses",
+            post(move || async move {
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\n"),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut f = Fixture::new().await;
+        let config = Config {
+            base_url: base_url.clone(),
+            model: "cut".into(),
+            api_key: "fixture".into(),
+            kind: mercury_engine::ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let store = EndpointStore::open(&f.home.path().join("providers")).unwrap();
+        let native = mercury_engine::models::NativeRoute {
+            protocol: Some("responses".into()),
+            ..Default::default()
+        };
+        let saved = store.save(None, "responses", &config).unwrap();
+        store
+            .save_with_route(&saved.id, "responses", &config, &native)
+            .unwrap();
+        let scope = store.config(&saved.id).unwrap().base_url;
+        let card = json!({"prompt_cache_prices":[{"base_url":scope,"model":"cut",
+            "input":2.0,"output":10.0,"cache_read":0.2,"write_5m":2.5}]});
+        mercury_engine::settings::ProfileSettings::update(f.home.path(), card.as_object().unwrap())
+            .unwrap();
+        f.route = format!("endpoint:{}", saved.id);
+        let result = f
+            .presets(&["cut"], "summary")
+            .run(f.home.path(), None, "compare", &f.cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.advisors, [Outcome::Failed]);
+        assert_eq!(result.answer, None);
+        assert_eq!(result.advisor_spend[0].tokens, tokens);
+        assert_eq!(result.advisor_spend[0].cost_micros, cost);
+    }
+}

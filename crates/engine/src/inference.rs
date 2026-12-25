@@ -434,7 +434,7 @@ impl CompletionInference {
         settings
             .prompt_cache_prices
             .iter()
-            .find(|price| price.matches(self.task.provider.config()))
+            .find(|price| price.names(self.task.provider.config()))
             .map(|price| price.cost(*usage))
     }
 
