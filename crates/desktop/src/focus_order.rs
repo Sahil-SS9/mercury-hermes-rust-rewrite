@@ -6,12 +6,26 @@ use iced::{
         Id, Operation, operate,
         operation::{self, Focusable, Outcome, Scrollable, scrollable::AbsoluteOffset},
     },
+    widget::TextInput,
 };
 
 /// The page whose fields Tab walks. The sidebar, the composer and other windows stay outside it.
 pub(super) const PAGE: &str = "mercury-settings-page";
 /// Space kept between a revealed field and the edge of its scroll area.
 const MARGIN: f32 = 24.0;
+/// iced offers a field without an input handler for focus like any other, and shows no cursor in it.
+/// This name is how both passes below tell it apart.
+const READ_ONLY: &str = "mercury-read-only-field";
+
+/// Give `field` its input handler, or take it out of the Tab order while it cannot be edited.
+pub(super) fn editable<'a, M: Clone>(field: TextInput<'a, M>, on_input: Option<impl Fn(String) -> M + 'a>) -> TextInput<'a, M> {
+    match on_input {
+        Some(on_input) => field.on_input(on_input),
+        None => field.id(READ_ONLY),
+    }
+}
+
+fn read_only(id: Option<&Id>) -> bool { id == Some(&Id::new(READ_ONLY)) }
 
 /// Focus the next or previous field of the page and scroll it into view.
 pub(super) fn step<T: Send + 'static>(forward: bool) -> Task<T> {
@@ -49,7 +63,8 @@ impl Find {
 impl Operation<Target> for Find {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Target>)) { operate(self); }
 
-    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        if read_only(id) { return; }
         if state.is_focused() { self.focused = Some(self.fields.len()); }
         self.fields.push(bounds);
     }
@@ -65,7 +80,9 @@ struct Move {
 impl<T> Operation<T> for Move {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) { operate(self); }
 
-    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        // Focused before it became read-only, so it still gives the focus up.
+        if read_only(id) { state.unfocus(); return; }
         if self.index == self.target.index { state.focus(); } else { state.unfocus(); }
         self.index += 1;
     }

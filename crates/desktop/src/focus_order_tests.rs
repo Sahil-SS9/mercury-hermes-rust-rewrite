@@ -121,6 +121,62 @@ fn tab_walks_the_settings_fields_wraps_and_reveals_them() {
     });
 }
 
+/// Which field has focus after each press.
+fn walk(app: &mut Mercury, modifiers: Modifiers, presses: usize) -> Vec<Vec<usize>> {
+    let steps: Vec<_> = (0..presses).map(|_| press(app, modifiers).expect("Tab moves focus")).collect();
+    let mut renderer = renderer();
+    let mut ui = UserInterface::build(app.view(), Size::new(900.0, 700.0), Cache::new(), &mut renderer);
+    steps.into_iter().map(|step| {
+        run(&mut ui, &renderer, step);
+        let now = fields(&mut ui, &renderer);
+        (0..now.focused.len()).filter(|index| now.focused[*index]).collect()
+    }).collect()
+}
+
+#[test]
+fn a_running_turn_takes_its_read_only_fields_out_of_the_order_both_ways() {
+    isolated_ui_test(|| {
+        let mut app = api_keys_page();
+        // The search box, then the endpoint's name, key and model.
+        assert_eq!(walk(&mut app, Modifiers::empty(), 5), [[0], [1], [2], [3], [0]]);
+        app.running = true;
+        assert_eq!(walk(&mut app, Modifiers::empty(), 3), [[0], [0], [0]], "only search can be edited");
+        assert_eq!(walk(&mut app, Modifiers::SHIFT, 3), [[0], [0], [0]]);
+        app.running = false;
+        assert_eq!(walk(&mut app, Modifiers::SHIFT, 5), [[3], [2], [1], [0], [3]], "the fields rejoin");
+
+        // The other pages with fields that a turn locks.
+        for view in [settings::View::CustomEndpoints, settings::View::Models] {
+            app.running = false;
+            let _ = app.update(Message::SettingsView(view));
+            let idle = walk(&mut app, Modifiers::empty(), 12).into_iter().collect::<std::collections::BTreeSet<_>>();
+            app.running = true;
+            let busy = walk(&mut app, Modifiers::empty(), 12).into_iter().collect::<std::collections::BTreeSet<_>>();
+            assert!(idle.len() > 1 && busy.len() == 1, "{idle:?} {busy:?}");
+        }
+    });
+}
+
+#[test]
+fn a_field_that_becomes_read_only_while_focused_gives_the_focus_up() {
+    isolated_ui_test(|| {
+        let mut app = api_keys_page();
+        let mut renderer = renderer();
+        let size = Size::new(900.0, 700.0);
+        let steps: Vec<_> = (0..2).map(|_| press(&mut app, Modifiers::empty()).unwrap()).collect();
+        let next = press(&mut app, Modifiers::empty()).unwrap();
+        let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+        for step in steps { run(&mut ui, &renderer, step); }
+        assert!(fields(&mut ui, &renderer).focused[1]);
+        let cache = ui.into_cache();
+        app.running = true;
+        let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
+        run(&mut ui, &renderer, next);
+        let now = fields(&mut ui, &renderer).focused;
+        assert!(now[0] && !now[1..].contains(&true), "{now:?}");
+    });
+}
+
 #[test]
 fn shift_tab_starts_at_the_last_field_and_views_outside_settings_are_left_alone() {
     isolated_ui_test(|| {
