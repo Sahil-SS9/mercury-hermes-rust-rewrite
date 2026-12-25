@@ -81,6 +81,21 @@ Configure branch protection on `main` to require `Build passed`, both Standards 
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
+## Check a cold gateway launch on macOS
+
+Owner discovery has a ten-second deadline in the gateway launch tests. On macOS, the first launch of a large, freshly linked executable can spend that budget before the gateway publishes an endpoint. Launching the same executable again can hide the delay.
+
+The [workspace test profile](../Cargo.toml) strips symbols from `mercury-gateway` on all platforms. Development and release settings stay unchanged. For a symbolic backtrace, add `--config 'profile.test.package.mercury-gateway.strip="none"'` to `cargo test`. That override restores the larger executable.
+
+After the [local setup](../CONTRIBUTING.md), clean the gateway package and run the launch tests before invoking the binary manually. This keeps dependency builds cached.
+
+```sh
+cargo clean --profile test -p mercury-gateway
+cargo build --locked -p mercury-python-host
+cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway \
+  --no-fail-fast --test cli_admin --test provider --test session_loop --test skill_curator
+```
+
 ## Refresh the gateway inventory
 
 The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway enables Reliquary. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
