@@ -26,6 +26,8 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+The [CI review reporter](../scripts/ci-review-jobs.rs) links cancelled jobs and identifies those that never received a runner. A cancellation alone does not establish why the run stopped. A failed Ubuntu package step with exit status 124 appears as a setup timeout. When a build job fails or is cancelled, the macOS and overall summary checks keep their own logs in collapsed sections. Their required status is unchanged. Run `bash scripts/test-ci-review-comment.sh` with Rust and jq to check the report offline.
+
 The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
 
 To refresh a missing summary, run `gh workflow run pr-triage.yml --ref main -f pr=NUMBER`. This works even when a merge conflict or pending fork approval prevents the activity workflow from running. Refreshing triage does not start CI.
