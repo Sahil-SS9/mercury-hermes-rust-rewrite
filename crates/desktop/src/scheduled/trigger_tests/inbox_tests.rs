@@ -122,11 +122,7 @@ fn inbox_scheduled(root: &std::path::Path) -> Scheduled {
     scheduled
 }
 
-#[tokio::test]
-async fn inbox_lists_delivered_results_and_opens_their_run_and_routine_chats() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open_gateway(directory.path()).unwrap();
-    let now = Utc::now();
+fn deliver_brief(store: &Store, now: chrono::DateTime<Utc>) -> cron::Claim {
     let job = store
         .create(
             Draft {
@@ -150,6 +146,38 @@ async fn inbox_lists_delivered_results_and_opens_their_run_and_routine_chats() {
     store
         .finish_gateway_inbox(&claim, "the brief".into(), now)
         .unwrap();
+    claim
+}
+
+#[tokio::test]
+async fn stale_inbox_selections_never_mark_a_result_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_gateway(directory.path()).unwrap();
+    deliver_brief(&store, Utc::now());
+    let mut scheduled = inbox_scheduled(directory.path());
+    refresh(&mut scheduled).await;
+    let id = scheduled.inbox[0].id.clone();
+    let scope = scheduled.scope;
+
+    for (open, revision, row) in [
+        (false, scope, id.as_str()),
+        (true, scope, "removed"),
+        (true, scope + 1, id.as_str()),
+    ] {
+        let _ = scheduled.update(Action::InboxView(open), config());
+        let task = scheduled.update(Action::InboxSelect(revision, row.into()), config());
+        assert!(scheduled.inbox_selected.is_none(), "stale selection {row}");
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(store.inbox_items(1).unwrap().0[0].unread);
+    }
+}
+
+#[tokio::test]
+async fn inbox_lists_delivered_results_and_opens_their_run_and_routine_chats() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_gateway(directory.path()).unwrap();
+    let now = Utc::now();
+    let cron::Claim { job, run } = deliver_brief(&store, now);
     let item = store.inbox_items(10).unwrap().0.remove(0);
     let texts = |element: Element<'_, Action>| {
         crate::interaction_tests::element_texts(element.map(crate::Message::Scheduled))
@@ -213,7 +241,7 @@ async fn inbox_lists_delivered_results_and_opens_their_run_and_routine_chats() {
     assert!(
         !scheduled.inbox_open
             && scheduled.selected.as_deref() == Some(job.id.as_str())
-            && scheduled.shown_run.as_deref() == Some(claim.run.id.as_str())
+            && scheduled.shown_run.as_deref() == Some(run.id.as_str())
     );
     assert!(
         !scheduled.templates && scheduled.template.is_none() && scheduled.template_query.is_empty(),

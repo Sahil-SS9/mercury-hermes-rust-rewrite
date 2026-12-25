@@ -636,7 +636,6 @@ impl Scheduled {
                 }
             }
             Action::Tick => return self.reload(),
-            Action::Trigger(_) | Action::Triggered(..) | Action::OpenedRoutine(_) | Action::OpenRunChat(..) => return Task::none(),
             Action::Stop(id) => {
                 if let Some(store) = self.store.clone() {
                     return self
