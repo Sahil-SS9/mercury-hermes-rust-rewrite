@@ -1,5 +1,6 @@
-//! Linux: a command that the terminal tool or a scheduled script starts gets the highest OOM score
-//! before it runs, so that in a full memory cgroup the kernel ends it before it ends Mercury.
+//! Linux: a command that the terminal tool, a scheduled script or a composer command starts gets the
+//! highest OOM score before it runs, so that in a full memory cgroup the kernel ends it before it ends
+//! Mercury.
 //!
 //! Without this, a command inherits Mercury's score and the kernel ends the largest process. Mercury
 //! is small, so one command that starts many smaller processes then gets Mercury ended.

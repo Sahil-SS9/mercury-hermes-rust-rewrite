@@ -759,7 +759,7 @@ The desktop shows the selected chat's goal above the composer, with a one-click 
 
 ## Persistence and limits
 
-On Linux, terminal jobs and scheduled scripts start with `oom_score_adj` 1000, so a full memory limit ends them before the gateway. MCP servers and plugin processes keep the gateway's score.
+On Linux, terminal jobs, scheduled scripts and composer commands that run through `/bin/sh` or pip start with `oom_score_adj` 1000, so a full memory limit ends them before the gateway. Direct Git reports, MCP servers and plugin processes keep the gateway's score.
 
 A local owner binds its control socket before restoration. Discovery keeps that connection open within one 15-second startup budget shared by the direct and parent-profile routes. Commands to an attached owner retain their three-second control deadline.
 
