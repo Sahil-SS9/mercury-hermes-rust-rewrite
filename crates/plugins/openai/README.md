@@ -28,7 +28,7 @@ A retry starts a new observer of the same admission. Use the original session he
 
 ## Verify a tool turn across a reconnect
 
-Run `cargo test --locked -p mercury-openai-plugin` for the native fixture suite. The Chat Completions retry case drops a stream while the tool waits in the session workspace and retries the request with the same idempotency key. It checks the session and admission IDs, the workspace marker and the final stop event. The live retry shows the pre-tool text and the answer. A settled Chat retry returns just the answer.
+Run `cargo test --locked -p mercury-openai-plugin` for the native fixture suite. The Chat Completions retry case drops a stream while the tool waits in the session workspace and retries the request with the same idempotency key. After reconnecting, the test asks the waiting tool to acknowledge a file in the workspace. It releases the tool only after that acknowledgement and checks for exit code zero, one marker, matching session and admission IDs, and a single stop event. The live retry shows the pre-tool text and the answer. A settled Chat retry returns just the answer.
 
 The [browser test](tests/openai_compat/open_webui.rs) uses Open WebUI 0.14.3 and a local Chromium executable. Install the unmodified 0.14.3 wheel with its matching slim dependencies in a disposable environment. Set `MERCURY_TEST_OPEN_WEBUI` to the absolute path of that environment’s `open-webui` command and `MERCURY_TEST_CHROMIUM` to the absolute path of the browser executable. Run the following from the workspace root.
 

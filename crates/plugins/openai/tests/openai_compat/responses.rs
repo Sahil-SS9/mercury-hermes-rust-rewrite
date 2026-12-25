@@ -673,14 +673,33 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
     gateway.shutdown().await.unwrap();
 }
 
-// Hold the tool after its first effect until the observer disconnects. A
-// bounded wait also lets a failed test shut the process down on both hosts.
+// The foreground terminal runs Bash, including Git Bash on Windows. Only a
+// tool still running after the retry can respond to the observer's probe.
 fn paused_marker() -> &'static str {
-    if cfg!(windows) {
-        r#"echo marker >> fixture-marker.txt && powershell.exe -NoProfile -Command "for ($i = 0; $i -lt 300; $i++) { if (Test-Path fixture-release) { exit 0 }; Start-Sleep -Milliseconds 50 }; exit 1""#
-    } else {
-        r#"echo marker >> fixture-marker.txt; i=0; while [ ! -f fixture-release ] && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i+1)); done; test -f fixture-release"#
-    }
+    r#"echo marker >> fixture-marker.txt || exit 1
+for ((i=0; i<300; i++)); do
+    if [ -f fixture-release ]; then break; fi
+    if [ -f fixture-probe ]; then echo waiting > fixture-waiting; fi
+    sleep 0.05
+done
+test -f fixture-release"#
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    timeout(Duration::from_secs(15), async {
+        while !path.try_exists().unwrap() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("tool did not create {}", path.display()));
+}
+
+fn terminal_result(provider: &Provider) -> Value {
+    let requests = provider.bodies.lock().unwrap();
+    let tool = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(tool["role"], "tool");
+    serde_json::from_str(tool["content"].as_str().unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -703,14 +722,7 @@ async fn unattended_chat_declines_a_tool_that_requires_approval() {
         .join("workspace/fixture-marker.txt");
     assert!(!marker.exists());
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
-    let tool = provider.bodies.lock().unwrap()[1]["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    assert_eq!(tool["role"], "tool");
-    let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    let result = terminal_result(&provider);
     assert!(result["error"].as_str().unwrap().contains("denied"));
     gateway.shutdown().await.unwrap();
 }
@@ -743,17 +755,10 @@ async fn chat_stream_reconnect_during_tool_execution_has_one_workspace_effect() 
         .session_dir(&session)
         .unwrap()
         .join("workspace/fixture-marker.txt");
-    timeout(Duration::from_secs(15), async {
-        while !marker.exists() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_file(&marker).await;
     // The effect exists, but the tool result has not reached the model.
     assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
     drop(first);
-    std::fs::write(marker.with_file_name("fixture-release"), "resume").unwrap();
     for retry in 0..2 {
         // The first retry joins the active turn. Do not start the second
         // request until the resumed stream has actually reached DONE.
@@ -765,6 +770,10 @@ async fn chat_stream_reconnect_during_tool_execution_has_one_workspace_effect() 
         );
         if retry == 0 {
             stream.expect_text("checking fixture now").await;
+            std::fs::write(marker.with_file_name("fixture-probe"), "probe").unwrap();
+            wait_for_file(&marker.with_file_name("fixture-waiting")).await;
+            assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+            std::fs::write(marker.with_file_name("fixture-release"), "resume").unwrap();
             release.store(true, Ordering::Release);
         }
         let frames = stream.finish().await;
@@ -796,7 +805,10 @@ async fn chat_stream_reconnect_during_tool_execution_has_one_workspace_effect() 
         assert!(!frames.contains("fixture-marker.txt"));
     }
     assert_eq!(library.sessions(None).unwrap().len(), 1);
-    assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "marker");
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+    let result = terminal_result(&provider);
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(result["error"].is_null(), "{result}");
     gateway.shutdown().await.unwrap();
 }
