@@ -108,6 +108,26 @@ Put the release title on the first line of `releases/v<version>.md` as `# <name>
 
 After the version PR merges, tag its merge commit `v<version>` and push the tag to build and publish the packages. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
 
+## Measure Desktop startup and a streaming cancellation
+
+Run this opt-in check in a graphical session. It opens one temporary Desktop window with a fresh local profile, disables plugin updates, makes one request to a loopback fixture, interrupts the still-open reply, closes the window and stops that profile’s gateway. It needs no account or model key.
+
+```sh
+cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey
+cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey -- --ignored --nocapture --test-threads=1
+```
+
+The first command checks the comparison logic without starting Desktop. The second prints one JSON object with the operating system, architecture, debug assertion setting, source revision when available and SHA-256 of the executable it ran. The revision comes from the tested executable. In a linked Git worktree, Desktop tracks that checkout’s HEAD and branch so commits refresh the revision without relinking on every measurement. The default executable is the Cargo test build. For a packaged target, build a test copy of the launcher with the usual package features plus `ui-test`. Set `MERCURY_TEST_DESKTOP_EXE` to the absolute path of the executable inside that copy. A normal release does not contain the probe. Record the commit, executable digest, build mode, renderer, display scale and hardware with each report.
+
+| Field | Measurement |
+| --- | --- |
+| `startup_us` | Time from launching the process to its first ready window with an attached local chat. Readiness is sampled every 10 ms. |
+| `idle_rss_bytes` | Resident memory of the Desktop process two seconds into a four-second idle period. Windows reports the working set. Child processes are excluded. |
+| `first_delta_us` | Time from sending the fixed prompt to the first assistant text in Desktop state. This excludes a physical display refresh. |
+| `stop_us` | Time from requesting Stop to observing an interrupted turn with streaming stopped. |
+
+Collect repeated samples on the same idle machine and compare the same build mode. Set `MERCURY_JOURNEY_LIMITS` to a JSON file containing `os`, `arch` and an upper bound for each of the four fields above. Choose the bounds from measured runs for that target. Missing or unknown fields, the wrong platform and regressions beyond a bound fail the check. Without the file the check still requires exactly one model request, a real streamed delta and an interrupted turn.
+
 ## Refresh the desktop guide captures
 
 For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each script. Put `{"language":"zh-Hans"}` or `{"language":"zh-Hant"}` in its `appearance-preferences.json`, set `MERCURY_SHOTS` to an empty output directory and `HERMES_HOME` to a disposable upstream home. Run `cargo test --locked -p mercury-desktop --lib -- screens::capture_screens --exact --ignored`. Compare the welcome screen, model setup, command picker and compact settings layout in both sets.

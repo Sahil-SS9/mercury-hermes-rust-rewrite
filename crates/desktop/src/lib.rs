@@ -4,6 +4,9 @@ use i18n::tr;
 pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
+#[cfg(feature = "ui-test")]
+#[path = "../tests/desktop_journey/probe.rs"]
+mod journey;
 mod session_order;
 use command_center::archive_undo;
 mod motion;
@@ -589,6 +592,8 @@ struct Mercury {
     /// A previous unexpected exit's notice, above every screen until dismissed.
     recovery_notice: Option<String>,
     main_window_ready: bool,
+    #[cfg(feature = "ui-test")]
+    journey: Option<journey::Probe>,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
     minimized: bool,
@@ -627,6 +632,8 @@ impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
+            #[cfg(feature = "ui-test")]
+            journey: journey::Probe::from_env(),
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
@@ -1312,6 +1319,8 @@ impl Mercury {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
+        #[cfg(feature = "ui-test")]
+        let task = journey::observe(self, task);
         let stream_mode = self.stream_pacing_mode();
         self.stream_mode.send_if_modified(|old| {
             if *old == stream_mode { return false; }
