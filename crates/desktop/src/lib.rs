@@ -1450,8 +1450,21 @@ impl Mercury {
         Task::none()
     }
 
-    fn open_local_result(&mut self, id: &str) {
+    fn local_schedule(&mut self, action: scheduled::Action) -> Task<Message> {
+        use scheduled::Action::{InboxRun, InboxSelect};
+        if self.screen != Screen::Cron && matches!(action, InboxRun(..) | InboxSelect(..)) {
+            return Task::none();
+        }
+        self.scheduled.update(action, self.config.clone()).map(Message::Scheduled)
+    }
+
+    fn open_local_result(&mut self, id: &str, inbox: Option<(u64, String)>) {
         if self.remote_routines() { return; }
+        if let Some((scope, item)) = inbox
+            && (self.screen != Screen::Cron || !self.scheduled.inbox_chat(scope, &item, id))
+        {
+            return;
+        }
         if self.running { self.note(tr("Stop the current response before opening another session.")); }
         else if let Some(library) = &self.library && let Ok(summary) = library.session(id) { self.open_chat(summary); }
     }
@@ -2187,10 +2200,8 @@ impl Mercury {
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
             Message::Scheduled(scheduled::Action::Remote(_)) => {}
-            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => self.open_local_result(&id),
-            Message::Scheduled(action) => {
-                return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
-            }
+            Message::Scheduled(scheduled::Action::OpenRunChat(id, inbox)) => self.open_local_result(&id, inbox),
+            Message::Scheduled(action) => return self.local_schedule(action),
             Message::LocalGateway(action) => {
                 if matches!(action, local_gateway::Action::Stop | local_gateway::Action::Restart) {
                     accounts::sign_in::gateway_down(self);
