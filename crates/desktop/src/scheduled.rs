@@ -1814,6 +1814,44 @@ mod trigger_tests {
     }
 
     #[tokio::test]
+    async fn stop_in_the_routine_header_cancels_only_its_live_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = Utc::now();
+        let start = |name: &str| {
+            let job = store.create(Draft {
+                name: name.into(),
+                script: "check.py".into(),
+                no_agent: true,
+                ..Draft::default()
+            }, now).unwrap();
+            let claim = store.claim_gateway_now(&job.id, name, now).unwrap();
+            store.begin(&claim, now).unwrap();
+            (job, claim.run.id)
+        };
+        let (job, run) = start("first");
+        let (_, other) = start("second");
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        refresh(&mut scheduled).await;
+        assert!(!store.cancellation_requested(&run).unwrap());
+
+        let header = scheduled.portal_detail_header(&job, true).map(crate::Message::Scheduled);
+        let clicks = crate::interaction_tests::click_label(header, tr("Stop"));
+        let [crate::Message::Scheduled(Action::Stop(id))] = clicks.as_slice() else {
+            panic!("expected one Stop action for the displayed routine");
+        };
+        assert_eq!(id, &run);
+        apply(&mut scheduled, Action::Stop(id.clone())).await;
+
+        let live = store.live_runs().unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().any(|r| r.id == run && r.cancel_requested));
+        assert!(live.iter().any(|r| r.id == other && !r.cancel_requested));
+    }
+
+    #[tokio::test]
     async fn completed_script_trigger_clears_request_and_shows_saved_output() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_gateway(directory.path()).unwrap();
