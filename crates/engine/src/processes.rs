@@ -669,14 +669,13 @@ impl Registry {
             } else {
                 format!("rewind:{}:{turn}:{call}", self.rewind_epoch)
             };
-            let args = [
+            let args = vec![
                 shell.to_string_lossy().into_owned(),
                 "--noprofile".into(),
                 "--norc".into(),
                 "-c".into(),
                 a.command,
             ];
-            let args = first_to_end(args.into());
             let mut pending = pty::PendingLaunch::new(core, core.agent_launch_id(conversation, &key)?)?;
             let id = core
                 .launch_agent_pty_for_turn(conversation, &key, &cwd, &args, (!a.persist_on_release).then_some(turn))
