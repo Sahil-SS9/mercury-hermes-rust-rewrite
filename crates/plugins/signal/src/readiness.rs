@@ -8,6 +8,7 @@ use reqwest::{Client, Response, StatusCode, Url, header, redirect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fmt,
     hash::{BuildHasher, Hasher, RandomState},
     net::IpAddr,
@@ -220,12 +221,14 @@ impl Worker {
     async fn run(self) {
         let (first, longest) = self.daemon.timing.retry;
         let mut delay = first;
+        // Read from the daemon, or a new stream's mark, but not yet taken by the sink.
+        let mut waiting = VecDeque::new();
         while !self.sink.is_closed() {
             let problem = match self.daemon.connect().await {
                 Ok((version, stream)) => {
                     self.publish(Readiness::Ready { version });
                     let opened = Instant::now();
-                    let Some(problem) = self.forward(stream).await else {
+                    let Some(problem) = self.forward(stream, &mut waiting).await else {
                         return;
                     };
                     // A daemon that keeps accepting and dropping the stream still backs off.
@@ -240,9 +243,20 @@ impl Worker {
             tokio::select! {
                 () = sleep(jittered(delay)) => delay = (delay * 2).min(longest),
                 () = self.repair.notified() => delay = first,
-                () = self.sink.closed() => return,
+                () = self.deliver(&mut waiting) => return,
             }
         }
+    }
+
+    /// Hand over what a closed stream left behind. Ends only when the sink closes.
+    async fn deliver(&self, waiting: &mut VecDeque<Received>) {
+        while !waiting.is_empty() {
+            let Ok(permit) = self.sink.reserve().await else { return };
+            if let Some(next) = waiting.pop_front() {
+                permit.send(next);
+            }
+        }
+        self.sink.closed().await;
     }
 
     fn publish(&self, next: Readiness) {
@@ -253,22 +267,36 @@ impl Worker {
         });
     }
 
-    /// Pass the stream on until it fails. `None` means the sink closed.
-    async fn forward(&self, mut stream: Response) -> Option<Readiness> {
+    /// Pass the stream on until it fails. `None` means the sink closed. A full sink stops reading,
+    /// never the account checks or a repair.
+    async fn forward(
+        &self,
+        mut stream: Response,
+        waiting: &mut VecDeque<Received>,
+    ) -> Option<Readiness> {
         let timing = self.daemon.timing;
-        self.sink.send(Received::Opened).await.ok()?;
+        // One mark is enough for streams that came and went unread, which also bounds what waits.
+        if waiting.back() != Some(&Received::Opened) {
+            waiting.push_back(Received::Opened);
+        }
         let mut check_at = Instant::now() + timing.recheck;
         let mut silent_at = Instant::now() + timing.idle;
         loop {
             tokio::select! {
-                chunk = stream.chunk() => {
-                    let Ok(Some(bytes)) = chunk else { return Some(Readiness::StreamInterrupted) };
-                    self.sink.send(Received::Bytes(bytes.to_vec())).await.ok()?;
+                permit = self.sink.reserve(), if !waiting.is_empty() => {
+                    permit.ok()?.send(waiting.pop_front()?);
                     // Counted once the sink took it: a slow reader is not a silent daemon.
                     silent_at = Instant::now() + timing.idle;
                     continue;
                 }
-                () = sleep_until(silent_at) => return Some(Readiness::StreamInterrupted),
+                chunk = stream.chunk(), if waiting.is_empty() => {
+                    let Ok(Some(bytes)) = chunk else { return Some(Readiness::StreamInterrupted) };
+                    waiting.push_back(Received::Bytes(bytes.to_vec()));
+                    continue;
+                }
+                () = sleep_until(silent_at), if waiting.is_empty() => {
+                    return Some(Readiness::StreamInterrupted);
+                }
                 () = self.sink.closed() => return None,
                 () = sleep_until(check_at) => {}
                 () = self.repair.notified() => {}
@@ -390,24 +418,27 @@ async fn read(mut response: Response) -> Option<Value> {
 
 /// The 0.14 series from 0.14.10. A later minor release can change the interface.
 fn supported(version: &str) -> bool {
-    version
-        .strip_prefix("0.14.")
-        .and_then(|patch| patch.parse::<u64>().ok())
-        .is_some_and(|patch| patch >= MIN_PATCH)
+    numbers(version).is_some_and(|[major, minor, patch]| {
+        (major, minor) == (0, 14) && patch >= MIN_PATCH
+    })
 }
 
-/// A version is shown to the operator, so keep only what one can contain.
+/// A plain release number, with parts too short to hold a phone number or an account ID.
+fn numbers(version: &str) -> Option<[u64; 3]> {
+    let parts: Vec<_> = version.split('.').collect();
+    let [major, minor, patch] = parts[..] else {
+        return None;
+    };
+    let number = |part: &str, digits: usize| {
+        let plain = part.len() <= digits && part.bytes().all(|byte| byte.is_ascii_digit());
+        plain.then(|| part.parse().ok()).flatten()
+    };
+    Some([number(major, 2)?, number(minor, 2)?, number(patch, 3)?])
+}
+
+/// The daemon chooses this text and a status shows it, so repeat only a release number.
 fn printable(version: &str) -> String {
-    let shown: String = version
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c))
-        .take(32)
-        .collect();
-    if shown.is_empty() {
-        "unknown".into()
-    } else {
-        shown
-    }
+    numbers(version).map_or_else(|| "unknown".into(), |_| version.to_owned())
 }
 
 #[cfg(test)]

@@ -457,13 +457,75 @@ fn only_the_checked_release_series_is_supported() {
     for version in ["0.14.10", "0.14.11", "0.14.100"] {
         assert!(supported(version), "{version}");
     }
-    for version in ["", "0.14.9", "0.14", "0.14.10-SNAPSHOT", "0.15.10", "1.0.0", "10.14.10"] {
+    for version in ["", "0.14.9", "0.14", "0.14.10-SNAPSHOT", "0.15.10", "1.0.0", "10.14.10", "0.14.+10", "0.14.15555550100", "0.14.10.1"] {
         assert!(!supported(version), "{version}");
     }
     assert_eq!(printable("0.13.24"), "0.13.24");
-    assert_eq!(printable("+1555 <b>x</b>"), "+1555bxb");
-    assert_eq!(printable("\u{202e}"), "unknown");
-    assert_eq!(printable(&"9".repeat(80)).len(), 32);
+    assert_eq!(printable("99.99.999"), "99.99.999");
+    for text in ["", "\u{202e}", "<b>1</b>", "0.14", "..", "+15555550100", "555.555.0100", "100.1.1", "1.100.1", "1.1.1000", ACI] {
+        assert_eq!(printable(text), "unknown", "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_status_never_repeats_an_account_the_daemon_puts_in_its_version() {
+    for leak in ["+15555550100", "555.555.0100", "0.14.15555550100", ACI] {
+        let (daemon, endpoint, _server) = Fixture::start().await;
+        *daemon.version.lock().unwrap() = leak.into();
+        let mut operator = connect(&endpoint, MANUAL);
+        let state = operator.until(|state| *state != Readiness::Checking).await;
+        let shown = serde_json::to_string(&state).unwrap();
+        assert_eq!(shown, r#"{"state":"unsupported_version","found":"unknown"}"#, "{leak}");
+    }
+}
+
+#[tokio::test]
+async fn a_full_sink_delays_neither_the_account_check_nor_a_repair() {
+    let (daemon, endpoint, _server) = Fixture::start().await;
+    let (sink, received) = mpsc::channel(1);
+    let link = Link::with_timing(Device::new(&endpoint, ACI).unwrap(), sink, MANUAL).unwrap();
+    let mut operator = Operator { link, received };
+    operator.ready().await;
+    // The mark fills the sink, so the first keepalive has nowhere to go and nobody reads.
+    timeout(Duration::from_secs(10), async {
+        while operator.received.is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stream is marked");
+    sleep(Duration::from_millis(100)).await;
+
+    daemon.unlink();
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::AccountMissing).await;
+    assert_eq!(daemon.opened.load(Ordering::SeqCst), 1, "no second stream");
+
+    *daemon.linked.lock().unwrap() = true;
+    operator.link.repair();
+    operator.ready().await;
+    assert_eq!((daemon.opened.load(Ordering::SeqCst), daemon.listening()), (2, 1));
+    // What the first stream had already delivered still arrives, before the second one's mark.
+    for _ in 0..2 {
+        assert_eq!(operator.next().await, Received::Opened);
+        assert_eq!(operator.next().await, Received::Bytes(b":\n".to_vec()));
+    }
+}
+
+#[tokio::test]
+async fn what_a_lost_stream_left_behind_is_delivered_while_disconnected() {
+    let (daemon, endpoint, _server) = Fixture::start().await;
+    let (sink, received) = mpsc::channel(1);
+    let link = Link::with_timing(Device::new(&endpoint, ACI).unwrap(), sink, MANUAL).unwrap();
+    let mut operator = Operator { link, received };
+    operator.ready().await;
+    sleep(Duration::from_millis(100)).await;
+    daemon.unlink();
+    operator.link.repair();
+    operator.until(|state| *state == Readiness::AccountMissing).await;
+    assert_eq!(operator.next().await, Received::Opened);
+    assert_eq!(operator.next().await, Received::Bytes(b":\n".to_vec()));
+    assert_eq!(operator.link.state(), Readiness::AccountMissing);
 }
 
 #[test]
