@@ -291,6 +291,25 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Recheck a plugin page after the harness has finished fitting it. Reads may
+/// spend time waiting on tool processing while a different client changes the
+/// owner or its documents. A stale page must not be counted or delivered.
+pub(super) fn record_delivery(root: &Path, usage: crate::managed_skills::SkillUse) -> Result<()> {
+    if let Some(id) = usage.id.strip_prefix("catalog:").filter(|id| id.starts_with("plugin/")) {
+        let _guard = lock_store(root)?;
+        let owners = owners(root);
+        let store = read(root)?;
+        let status = state(&store, &owners);
+        ensure!(!status.disabled.contains(id), "This plugin skill is disabled");
+        let document = store.installed.get(id).context("This plugin skill is no longer installed")?;
+        ensure!(
+            fingerprint(document.as_bytes()) == usage.revision,
+            "This plugin skill changed during the read. Request the current version."
+        );
+    }
+    crate::managed_skills::Store::new(root).record_use(usage)
+}
+
 /// Visible installed catalog and plugin documents, with content revisions.
 pub fn installed_skills(root: &Path) -> Result<Vec<crate::managed_skills::SkillUse>> {
     use crate::managed_skills::{SkillSource, SkillUse};
