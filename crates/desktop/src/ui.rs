@@ -805,7 +805,7 @@ impl Mercury {
         let check = (!state.loading()).then_some(Message::Statusbar(statusbar::Action::Allowance(Action::Check)));
         let fallback = state.limited().then(|| link(tr("Review fallback models"), Some(Message::SettingsView(settings::View::Models))));
         let actions = local.then(|| row![link(if state.loading() { tr("Loading…") } else { tr("Refresh") }, check), fallback].spacing(4));
-        let head = row![text(tr("Plan allowance")).size(12), Space::new().width(Fill), text(state.plan()).size(11).color(p.muted)];
+        let head = row![text(tr("Plan allowance")).size(12), Space::new().width(Fill), text(if local { state.plan() } else { "" }).size(11).color(p.muted)];
         let body = column![rule::horizontal(1), head.align_y(Alignment::Center)].spacing(8);
         let body = lines(state, local, chrono::Utc::now()).into_iter().fold(body, |body, line| body.push(text(line).size(11).color(p.muted)));
         Some(body.push(actions).into())

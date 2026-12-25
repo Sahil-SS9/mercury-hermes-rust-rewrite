@@ -9,6 +9,8 @@ use mercury_engine::accounts::plan_allowance::{Reading, Window};
 pub(crate) struct State {
     request: u64,
     loading: bool,
+    /// The sign-in everything here belongs to. `None` without a plan on this computer.
+    account: Option<String>,
     reading: Option<Reading>,
     error: Option<String>,
 }
@@ -30,8 +32,8 @@ impl State {
 
     /// Start a check for the account signed in now, unless one is running. The number names the check.
     pub fn begin(&mut self, account: Option<&str>) -> Option<u64> {
+        self.follow(account);
         if self.loading || account.is_none() { return None; }
-        self.forget_other_accounts(account);
         self.error = None;
         self.loading = true;
         self.request = self.request.wrapping_add(1);
@@ -41,21 +43,24 @@ impl State {
     /// Take the answer to the latest check. `account` is the sign-in in use now, or `None` when the
     /// chat has moved to a provider without a plan.
     pub fn settle(&mut self, request: u64, answer: Result<Reading, String>, account: Option<&str>) {
+        // The account or provider may have changed while the check ran.
+        self.follow(account);
         if request != self.request { return; }
         self.loading = false;
         match answer {
-            Ok(reading) => self.reading = Some(reading),
+            Ok(reading) => self.reading = Some(reading).filter(|reading| Some(reading.account.as_str()) == account),
             Err(error) => {
                 self.reading.take_if(|reading| !reading.allowance.limited);
                 self.error = Some(error);
             }
         }
-        // The account or provider may have changed while the check ran.
-        self.forget_other_accounts(account);
     }
 
-    fn forget_other_accounts(&mut self, account: Option<&str>) {
-        self.reading.take_if(|reading| Some(reading.account.as_str()) != account);
+    /// Drop the reading, error and running check of any other sign-in. A late answer to that check
+    /// no longer has a matching number.
+    fn follow(&mut self, account: Option<&str>) {
+        if self.account.as_deref() == account { return; }
+        *self = Self { request: self.request.wrapping_add(1), account: account.map(Into::into), ..Self::default() };
     }
 }
 

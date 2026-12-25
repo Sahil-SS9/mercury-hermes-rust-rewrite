@@ -73,3 +73,26 @@ fn opening_the_popup_asks_only_for_a_signed_in_plan() {
         assert_eq!(app.update(Message::Statusbar(statusbar::Action::Allowance(Action::Check))).units(), 0);
     });
 }
+
+#[test]
+fn a_remote_chat_never_shows_this_computers_plan() {
+    isolated_ui_test(|| {
+        use super::connections::{Action, Mode};
+        let (mut app, _boot) = Mercury::new();
+        for action in [
+            Action::Mode(Mode::Remote), Action::Url("https://untrusted.example".into()),
+            Action::Token("fixture-token".into()), Action::Save,
+        ] {
+            let _ = app.update(Message::Connection(action));
+        }
+        assert!(app.chat.is_remote());
+        app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+        app.config.api_key.clear();
+        let check = app.statusbar.allowance.begin(Some("a")).unwrap();
+        app.statusbar.allowance.settle(check, Ok(reading("a", 100.0, true)), Some("a"));
+        assert_eq!(app.statusbar.allowance.plan(), "plus");
+        let shown = element_texts(app.plan_allowance().expect("the section explains why it is empty"));
+        assert!(shown.iter().any(|line| line.starts_with("Unavailable here")), "{shown:?}");
+        assert!(!shown.contains(&"plus".into()) && !shown.iter().any(|line| line.contains("limit")), "{shown:?}");
+    });
+}

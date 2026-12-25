@@ -66,6 +66,47 @@ fn a_reading_never_follows_a_change_of_account_or_provider() {
 }
 
 #[test]
+fn signing_out_or_switching_drops_the_reading_error_and_running_check() {
+    let limited = || {
+        let mut state = State::default();
+        let check = state.begin(Some("a")).unwrap();
+        state.settle(check, Ok(reading("a", 100.0, true)), Some("a"));
+        assert!(state.limited() && state.plan() == "plus");
+        state
+    };
+    let unknown = ["Unavailable. The remaining allowance is unknown."];
+
+    let mut state = limited();
+    assert_eq!(state.begin(None), None);
+    assert!(!state.limited() && state.plan().is_empty());
+    assert_eq!(lines(&state, true, at(0)), unknown, "signed out");
+
+    // The account changes while a refresh for the old one is still running.
+    for late in [Ok(reading("a", 100.0, true)), Err("offline".to_owned())] {
+        let mut state = limited();
+        let old = state.begin(Some("a")).unwrap();
+        let new = state.begin(Some("b")).expect("the new account does not wait for the old check");
+        assert!(state.loading && !state.limited() && lines(&state, true, at(0)).is_empty());
+        state.settle(old, late.clone(), Some("b"));
+        assert!(state.loading && state.reading.is_none() && state.error.is_none(), "the late answer is ignored");
+        state.settle(new, Ok(reading("b", 3.0, false)), Some("b"));
+        assert_eq!(state.reading, Some(reading("b", 3.0, false)));
+
+        // The same change, noticed only when the old answer arrives.
+        let mut state = limited();
+        let old = state.begin(Some("a")).unwrap();
+        state.settle(old, late, Some("b"));
+        assert!(!state.loading && !state.limited());
+        assert_eq!(lines(&state, true, at(0)), unknown, "no error of the old account either");
+    }
+
+    let mut state = limited();
+    let failed = state.begin(Some("a")).unwrap();
+    state.settle(failed, Err("offline".into()), Some("a"));
+    assert!(state.limited(), "the same account keeps its warning");
+}
+
+#[test]
 fn each_line_says_what_is_known() {
     let mut state = State::default();
     let line = |minutes, resets_at| window_line(&Window { minutes, used: 41.6, resets_at });
