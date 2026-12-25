@@ -155,3 +155,88 @@ fn reviewing_a_profile_rollback_never_reinstates_a_revoked_plugin() {
     assert_eq!(unaffected.skill.revision, separate);
     assert_eq!(unaffected.files["SKILL.md"], SECOND);
 }
+
+#[test]
+fn revocation_while_waiting_for_the_usage_writer_suppresses_the_page_and_count() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    static BLOCKED: AtomicBool = AtomicBool::new(false);
+    fn busy(attempt: i32) -> bool {
+        BLOCKED.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        attempt < 1000
+    }
+
+    for change in [
+        "disable skill",
+        "disable plugin",
+        "revoke policy",
+        "replace page",
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        install_guide(root, "a", FIRST);
+        let pending = page(root).unwrap();
+        let mut db = crate::db::open(root).unwrap();
+        let held = crate::db::writing(&mut db).unwrap();
+        BLOCKED.store(false, Ordering::SeqCst);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                Store::on_next_usage_busy(busy);
+                deliver(root, pending)
+            });
+            // Confirm SQLite reached the reserved writer before changing access.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !BLOCKED.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "delivery did not reach the writer"
+                );
+                std::thread::yield_now();
+            }
+            match change {
+                "disable skill" => {
+                    crate::skill_catalog::enable(root, "plugin/tiny/example", false).unwrap();
+                }
+                "disable plugin" => set_enabled(root, "tiny", false).unwrap(),
+                "revoke policy" => {
+                    let policy: PluginPolicy = serde_json::from_value(json!({
+                        "revocations":[{"kind":"plugin","name":"tiny"}]
+                    }))
+                    .unwrap();
+                    write_policy(root, &policy).unwrap();
+                }
+                "replace page" => install_guide(root, "b", SECOND),
+                _ => unreachable!(),
+            }
+            if change == "replace page" {
+                assert!(
+                    page(root).unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Updated instructions")
+                );
+            } else {
+                assert!(page(root).is_err());
+            }
+            held.commit().unwrap();
+            worker.join().unwrap()
+        });
+        let count: i64 = db
+            .query_row(
+                "SELECT coalesce(sum(read_count), 0) FROM skill_usage WHERE id = ?1",
+                [ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("This plugin skill"))
+                && result.get("content").is_none()
+                && count == 0,
+            "{change}: {result}, read count {count}"
+        );
+    }
+}

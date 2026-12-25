@@ -902,7 +902,7 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
-A plugin guide and a profile-managed skill with the same name have separate owners. Rolling back the managed copy leaves the plugin and its permissions alone. If an update replaces a plugin guide or the owner withdraws access while a page is being prepared, the read fails without returning that page or counting it as a use. Request the current guide again if it is still available.
+A plugin guide and a profile-managed skill with the same name have separate owners. Rolling back the managed copy leaves the plugin and its permissions alone. If an update replaces a plugin guide or the owner withdraws access while a page is being prepared, the read fails without returning that page or counting it as a use. This includes changes made while delivery is waiting for a database writer. The final access check and usage commit hold the plugin and catalog locks together. Request the current guide again if it is still available.
 
 ## Headless Telegram
 
