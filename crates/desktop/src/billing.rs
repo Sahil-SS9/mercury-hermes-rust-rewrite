@@ -21,6 +21,8 @@ mod portal {
     pub(crate) struct State {
         pub(in crate::billing) request: u64,
         pub(in crate::billing) loading: bool,
+        /// The sign-in that `overview` and a running request belong to.
+        pub(in crate::billing) account: Option<String>,
         pub(in crate::billing) overview: Option<Result<Overview, String>>,
     }
 
@@ -42,8 +44,9 @@ mod portal {
 
     pub(crate) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         match action {
-            Action::Refresh if app.portal_connected && !app.billing.loading => {
-                let id = begin(&mut app.billing);
+            Action::Refresh if app.portal_connected => {
+                let current = mercury_engine::portal::account_identity();
+                let Some(id) = begin(&mut app.billing, current) else { return Task::none() };
                 Task::perform(fetch(), move |reply| Message::Billing(Action::Loaded(id, reply)))
             }
             Action::Refresh => Task::none(),
@@ -55,10 +58,17 @@ mod portal {
         }
     }
 
-    pub(in crate::billing) fn begin(state: &mut State) -> u64 {
+    /// Start a request for the account signed in now, unless one is running for it. Another account's
+    /// details and request go first, so they never show while the new ones load.
+    pub(in crate::billing) fn begin(state: &mut State, current: Option<String>) -> Option<u64> {
+        if state.account != current {
+            state.clear();
+            state.account = current;
+        }
+        if state.loading { return None; }
         state.loading = true;
         state.request = state.request.wrapping_add(1);
-        state.request
+        Some(state.request)
     }
 
     async fn fetch() -> Reply {
@@ -71,10 +81,12 @@ mod portal {
     pub(in crate::billing) fn settle(state: &mut State, id: u64, reply: Reply, current: Option<String>) {
         if id != state.request { return; }
         state.loading = false;
+        let same = current.is_some() && state.account == current;
         state.overview = match reply {
-            Ok((account, overview)) => (Some(account) == current).then_some(Ok(overview)),
-            Err(error) => current.map(|_| Err(error)),
+            Ok((account, overview)) => (same && Some(account) == current).then_some(Ok(overview)),
+            Err(error) => same.then_some(Err(error)),
         };
+        state.account = current;
     }
 
     pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {

@@ -64,38 +64,88 @@ mod plugin {
 
     fn balance(value: &str) -> Overview { Overview::Details(vec![("Credit balance (USD)", value.into())]) }
 
+    fn who(account: &str) -> Option<String> { Some(account.into()) }
+
     #[test]
     fn a_reply_shows_only_for_the_account_and_request_it_belongs_to() {
         let mut state = State::default();
-        let first = begin(&mut state);
+        let first = begin(&mut state, who("a")).unwrap();
         assert!(state.loading);
         // Another account signs in elsewhere while the request runs.
-        settle(&mut state, first, Ok(("a".into(), balance("5"))), Some("b".into()));
+        settle(&mut state, first, Ok(("a".into(), balance("5"))), who("b"));
         assert!(!state.loading && state.overview.is_none());
 
-        let second = begin(&mut state);
-        settle(&mut state, first, Ok(("b".into(), balance("5"))), Some("b".into()));
+        let second = begin(&mut state, who("b")).unwrap();
+        settle(&mut state, first, Ok(("b".into(), balance("5"))), who("b"));
         assert!(state.loading && state.overview.is_none(), "an older reply does not end the newer request");
-        settle(&mut state, second, Ok(("b".into(), balance("7"))), Some("b".into()));
+        settle(&mut state, second, Ok(("b".into(), balance("7"))), who("b"));
         assert_eq!(state.overview, Some(Ok(balance("7"))));
 
-        let third = begin(&mut state);
-        settle(&mut state, third, Err("offline".into()), Some("b".into()));
+        let third = begin(&mut state, who("b")).unwrap();
+        assert_eq!(state.overview, Some(Ok(balance("7"))), "the same account keeps its details while they reload");
+        settle(&mut state, third, Err("offline".into()), who("b"));
         assert_eq!(state.overview, Some(Err("offline".into())), "an outage replaces the old balance");
-        let fourth = begin(&mut state);
-        settle(&mut state, fourth, Err("offline".into()), None);
+        let fourth = begin(&mut state, who("b")).unwrap();
+        settle(&mut state, fourth, Err("offline".into()), who("c"));
+        assert_eq!(state.overview, None, "one account's error is not another's");
+        let fifth = begin(&mut state, who("c")).unwrap();
+        settle(&mut state, fifth, Err("offline".into()), None);
         assert_eq!(state.overview, None, "signed out");
 
-        let fifth = begin(&mut state);
+        let sixth = begin(&mut state, who("b")).unwrap();
         state.clear();
         assert!(!state.loading);
-        settle(&mut state, fifth, Ok(("b".into(), balance("9"))), Some("b".into()));
+        settle(&mut state, sixth, Ok(("b".into(), balance("9"))), who("b"));
         assert_eq!(state.overview, None, "a sign-out or new sign-in retires the request");
 
         let mut state = State::default();
-        let before = begin(&mut state);
+        let before = begin(&mut state, who("b"));
         state.clear();
-        assert_ne!(begin(&mut state), before, "the next account's request never reuses the old number");
+        assert_ne!(begin(&mut state, who("b")), before, "the next account's request never reuses the old number");
+    }
+
+    /// The first account's balance is on screen, or being reloaded, when another account signs in
+    /// elsewhere and the page is opened again.
+    #[test]
+    fn another_accounts_details_are_gone_while_the_new_ones_load() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.portal_connected = true;
+            for reloading in [false, true] {
+                for reply in [Ok(("b".to_owned(), balance("34"))), Err("offline".to_owned())] {
+                    app.billing = State::default();
+                    let id = begin(&mut app.billing, who("a")).unwrap();
+                    settle(&mut app.billing, id, Ok(("a".into(), balance("12.50"))), who("a"));
+                    assert!(element_texts(view(&app)).contains(&"12.50".into()));
+                    let old = if reloading { begin(&mut app.billing, who("a")).unwrap() } else { id };
+
+                    let new = begin(&mut app.billing, who("b")).expect("the new account's request does not wait");
+                    let labels = element_texts(view(&app));
+                    assert!(!labels.contains(&"12.50".into()) && labels.contains(&"Loading…".into()), "{labels:?}");
+                    settle(&mut app.billing, old, Ok(("a".into(), balance("12.50"))), who("b"));
+                    assert!(app.billing.loading && app.billing.overview.is_none(), "the old reply is ignored");
+
+                    let shown = if reply.is_ok() { "34" } else { "offline" };
+                    settle(&mut app.billing, new, reply, who("b"));
+                    let labels = element_texts(view(&app));
+                    assert!(labels.contains(&shown.into()) && !labels.contains(&"12.50".into()), "{labels:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn opening_the_page_drops_the_details_of_an_account_no_longer_signed_in() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.portal_connected = true;
+            app.billing.account = who("a");
+            app.billing.overview = Some(Ok(balance("12.50")));
+            assert_ne!(mercury_engine::portal::account_identity(), who("a"));
+            let opened = app.update(Message::SettingsView(View::Billing));
+            assert!(app.billing.loading && opened.units() > 0);
+            assert!(!element_texts(view(&app)).contains(&"12.50".into()));
+        });
     }
 
     #[test]
