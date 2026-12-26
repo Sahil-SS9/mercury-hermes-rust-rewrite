@@ -9,6 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Focus and key events share one subscription to preserve their order.
+#[derive(Clone)]
+pub(super) enum Input {
+    Focus,
+    Key(iced::keyboard::Event, iced::event::Status),
+}
+
 /// How long after a window gains focus its close chord is treated as belonging
 /// to the app that just lost focus.
 pub(super) const FOCUS_GRACE: Duration = Duration::from_millis(200);

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 fn key(window: iced::window::Id, character: &str, modifiers: keyboard::Modifiers) -> Message {
     let key = keyboard::Key::Character(character.into());
-    Message::GlobalKey(
-        keyboard::Event::KeyPressed {
+    window_input_event(
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key,
             physical_key: keyboard::key::Physical::Unidentified(
@@ -17,10 +17,10 @@ fn key(window: iced::window::Id, character: &str, modifiers: keyboard::Modifiers
             modifiers,
             text: None,
             repeat: false,
-        },
+        }),
         iced::event::Status::Captured,
         window,
-    )
+    ).unwrap()
 }
 
 fn floating_chat(app: &mut Mercury) -> (iced::window::Id, iced::window::Id) {
@@ -185,7 +185,7 @@ fn a_close_chord_landing_as_focus_arrives_is_swallowed() {
         let open = app.tabs.entries.len();
         let quick = iced::window::Id::unique();
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(quick)));
-        let _ = app.update(Message::WindowFocus(quick));
+        let _ = app.update(window_input_event(iced::Event::Window(iced::window::Event::Focused), iced::event::Status::Ignored, quick).unwrap());
         let _ = app.update(key(quick, "w", keyboard::Modifiers::COMMAND));
         assert_eq!(app.quick_entry.window, Some(quick), "focus grace applies to Quick Entry");
         std::thread::sleep(Duration::from_millis(220));
@@ -195,7 +195,7 @@ fn a_close_chord_landing_as_focus_arrives_is_swallowed() {
         let _ = app.update(key(quick, "w", keyboard::Modifiers::COMMAND));
         assert_eq!(app.tabs.entries.len(), open, "a stale window cannot close the current chat");
 
-        let _ = app.update(Message::WindowFocus(main));
+        let _ = app.update(window_input_event(iced::Event::Window(iced::window::Event::Focused), iced::event::Status::Ignored, main).unwrap());
         let _ = app.update(key(main, "w", keyboard::Modifiers::COMMAND));
         assert_eq!(app.tabs.entries.len(), open, "a chord right after focus belongs to the previous app");
         std::thread::sleep(std::time::Duration::from_millis(220));
