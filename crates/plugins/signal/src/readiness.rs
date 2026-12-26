@@ -280,7 +280,8 @@ impl Worker {
             waiting.push_back(Received::Opened);
         }
         let mut check_at = Instant::now() + timing.recheck;
-        let mut silent_at = Instant::now() + timing.idle;
+        // Opened is queued, so the idle arm stays disabled until the first delivery.
+        let mut silent_at = Instant::now();
         loop {
             tokio::select! {
                 permit = self.sink.reserve(), if !waiting.is_empty() => {
