@@ -165,6 +165,9 @@ fn hud_close_chord_leaves_the_floating_chat() {
         let (mut app, boot) = Mercury::new();
         drop(boot);
         let (_, hud) = floating_chat(&mut app);
+        let other = iced::window::Id::unique();
+        let _ = app.update(key(other, "w", keyboard::Modifiers::COMMAND));
+        assert!(app.hud.on && app.hud.window == Some(hud), "another window cannot dismiss the HUD");
         let _ = app.update(key(hud, "w", keyboard::Modifiers::COMMAND));
         assert!(!app.hud.on && app.hud.window.is_none(), "⌘W in the HUD leaves HUD mode");
         assert_eq!(app.screen, Screen::Chat);
