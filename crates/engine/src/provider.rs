@@ -1165,6 +1165,13 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// What the provider reported for the reply it did not finish.
+    usage: Option<crate::usage::Usage>,
+}
+
+/// Tokens reported with a reply that ended in this error.
+fn failed_usage(error: &anyhow::Error) -> Option<crate::usage::Usage> {
+    error.downcast_ref::<ProviderFailure>()?.usage
 }
 
 impl ProviderFailure {
@@ -1176,6 +1183,7 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            usage: None,
         }
     }
 }
@@ -1202,6 +1210,10 @@ pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
     error.downcast_ref::<ProviderFailure>()?.retry_until
+}
+
+pub(crate) fn failed_status(error: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    error.downcast_ref::<ProviderFailure>()?.status
 }
 
 pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]> {
@@ -1630,6 +1642,11 @@ impl RequestCredential {
         recover: impl FnOnce(String) -> Renewal<Option<String>> + Send + 'static,
     ) -> Self {
         Self { key, grant: Some(grant), recover: Some(Box::new(recover)) }
+    }
+
+    /// The sign-in behind this credential. A borrowed one has only its token to go by.
+    pub(crate) fn identity(&self) -> String {
+        grant_identity(self.grant.as_deref(), &self.key, None)
     }
 
     async fn recover_rejected(&mut self, failure: &ProviderFailure) -> Result<bool> {
@@ -2480,26 +2497,37 @@ impl Provider {
             .context("OpenCode Go returned an invalid usage response")
     }
 
+    /// Send one authenticated read. A managed sign-in is renewed once if its token is rejected.
+    pub(crate) async fn renewing_request(
+        credential: &mut RequestCredential,
+        request: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<Response> {
+        loop {
+            let sent = Self::send_request(request(&credential.key), !credential.key.trim().is_empty(), ProviderKind::Auto).await;
+            let error = match sent {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            let renewed = match error.downcast_ref::<ProviderFailure>() {
+                Some(failure) => credential.recover_rejected(failure).await.unwrap_or(false),
+                None => false,
+            };
+            if renewed { continue; }
+            return Err(error);
+        }
+    }
+
     /// Nous automatic model selection makes an authenticated catalog request before inference.
     pub(crate) async fn portal_catalog_request(
         mut credential: RequestCredential,
         request: impl Fn(&str) -> RequestBuilder,
     ) -> Result<(Response, String)> {
-        loop {
-            match Self::send_request(request(&credential.key), !credential.key.trim().is_empty(), ProviderKind::Auto).await {
-                Ok(response) => return Ok((response, credential.key)),
-                Err(error) => {
-                    if let Some(failure) = error.downcast_ref::<ProviderFailure>() {
-                        if credential.recover_rejected(failure).await.unwrap_or(false) {
-                            continue;
-                        }
-                        if let Some(status) = failure.status {
-                            bail!("Nous model discovery returned HTTP {status}");
-                        }
-                    }
-                    bail!("Could not reach the Nous model catalog");
-                }
-            }
+        match Self::renewing_request(&mut credential, request).await {
+            Ok(response) => Ok((response, credential.key)),
+            Err(error) => match failed_status(&error) {
+                Some(status) => bail!("Nous model discovery returned HTTP {status}"),
+                None => bail!("Could not reach the Nous model catalog"),
+            },
         }
     }
 
@@ -2829,6 +2857,7 @@ impl Provider {
             ..ResponsesStream::default()
         };
         let mut committed = false;
+        let mut usage = None;
         let result = async {
             while let Some(event) = events.next().await {
                 // Keep reflected parser and transport diagnostics out of the conversation.
@@ -2854,6 +2883,11 @@ impl Provider {
                     Protocol::Anthropic => !anthropic.blocks.is_empty(),
                     Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
                 };
+                usage = match self.protocol {
+                    Protocol::OpenAi => openai.usage,
+                    Protocol::Anthropic => anthropic.usage,
+                    Protocol::Responses => responses.usage,
+                };
                 if done? {
                     break;
                 }
@@ -2865,11 +2899,6 @@ impl Provider {
                     route: scope.to_owned(), reasoning_content, parts: Vec::new(),
                 }
             });
-            let usage = match self.protocol {
-                Protocol::OpenAi => openai.usage,
-                Protocol::Anthropic => anthropic.usage,
-                Protocol::Responses => responses.usage,
-            };
             let truncated = openai.finish.as_deref() == Some("length");
             let calls = match self.protocol {
                 Protocol::OpenAi => openai.finish(),
@@ -2892,6 +2921,7 @@ impl Provider {
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
             failure.committed |= committed;
+            failure.usage = usage;
             failure.set_retry_after(retry_after);
             failure.into()
         })
@@ -2899,7 +2929,7 @@ impl Provider {
 }
 
 /// Workspace headers the Codex backend reads from the OAuth JWT (agent/codex_headers.py).
-fn codex_account_headers(token: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn codex_account_headers(token: &str) -> Vec<(&'static str, String)> {
     use base64::Engine;
     let Some(payload) = token.split('.').nth(1) else { return vec![] };
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else { return vec![] };
@@ -3092,6 +3122,10 @@ impl ResponsesStream {
         }
         let index = event["output_index"].as_u64().unwrap_or(self.next_item);
         if event["type"] == "response.output_item.done" { self.next_item = index.saturating_add(1); }
+        // Every closing event can carry the bill, including one for an answer cut short.
+        if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
+            self.usage = Some(usage);
+        }
         match event["type"].as_str().unwrap_or_default() {
             // A refusal is the provider's answer: shown, not reported as an empty response.
             "response.output_text.delta" | "response.refusal.delta" => if let Some(delta) = event["delta"].as_str().filter(|delta| !delta.is_empty()) {
@@ -3110,9 +3144,6 @@ impl ResponsesStream {
                 self.complete_message(index, &event["item"], emit)?;
             }
             "response.completed" | "response.done" => {
-                if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
-                    self.usage = Some(usage);
-                }
                 if let Some(items) = completed_output(&event) {
                     let mut final_ids = HashSet::new();
                     for (index, item) in items.iter().enumerate() {

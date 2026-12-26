@@ -4,6 +4,9 @@ use i18n::tr;
 pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
+#[cfg(feature = "ui-test")]
+#[path = "../tests/desktop_journey/probe.rs"]
+mod journey;
 mod session_order;
 use command_center::archive_undo;
 mod motion;
@@ -35,6 +38,7 @@ mod tabs;
 mod attachments;
 mod commands;
 mod shortcuts;
+mod window_keys;
 mod vault;
 mod backdrop;
 mod command_center;
@@ -88,6 +92,8 @@ mod ui_performance;
 mod screens;
 #[cfg(test)]
 mod partial_redraw_tests;
+#[cfg(test)]
+mod plan_allowance_tests;
 mod hud;
 mod accounts;
 mod webhooks;
@@ -482,7 +488,7 @@ enum Message {
     Appearance(appearance::Action),
     Tab(tabs::Action),
     OpenCommands, Commands(commands::Message), FocusCommands,
-    Shortcuts(shortcuts::Message), GlobalKey(keyboard::Event, iced::event::Status),
+    Shortcuts(shortcuts::Message), WindowInput(iced::window::Id, window_keys::Input),
     Vault(vault::Message),
     #[cfg(feature = "ui-test")]
     Capture,
@@ -531,7 +537,7 @@ impl fmt::Debug for Message {
             Self::Appearance(_) => "Appearance",
             Self::Tab(_) => "SessionTab",
             Self::OpenCommands => "OpenCommands", Self::Commands(_) => "Commands", Self::FocusCommands => "FocusCommands",
-            Self::Shortcuts(_) => "Shortcuts", Self::GlobalKey(..) => "GlobalKey",
+            Self::Shortcuts(_) => "Shortcuts", Self::WindowInput(..) => "WindowInput",
             Self::Vault(_) => "Vault([redacted])", Self::Checkpoint(_) => "Checkpoint",
             #[cfg(feature = "ui-test")]
             Self::Capture | Self::Captured(_) => "Capture",
@@ -577,7 +583,7 @@ struct Mercury {
     voice: voice::State,
     draft_files: attachments::DraftFiles,
     draft_outbox: attachments::DraftOutbox,
-    agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers, key_clock: window_keys::FocusClock,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -590,6 +596,8 @@ struct Mercury {
     /// A previous unexpected exit's notice, above every screen until dismissed.
     recovery_notice: Option<String>,
     main_window_ready: bool,
+    #[cfg(feature = "ui-test")]
+    journey: Option<journey::Probe>,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
     minimized: bool,
@@ -628,6 +636,8 @@ impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
+            #[cfg(feature = "ui-test")]
+            journey: journey::Probe::from_env(),
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
@@ -644,7 +654,7 @@ impl Mercury {
             voice: voice::State::default(),
             draft_files: attachments::DraftFiles::default(),
             draft_outbox: attachments::DraftOutbox::default(),
-            agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(), key_clock: window_keys::FocusClock::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::Collector::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
@@ -773,7 +783,7 @@ impl Mercury {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(window_input_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
@@ -1076,10 +1086,16 @@ impl Mercury {
             self.note(tr("Wait for the chat history update to finish."));
             return Task::none();
         }
+        // A pending attachment belongs to this draft: Enter cannot submit or run a
+        // slash command until staging finishes, and the notice says why.
+        if from_composer && self.draft_files.pending > 0 {
+            self.note(tr("Adding attachment…"));
+            return Task::none();
+        }
         if let Some(task) = slash::run_with_origin(self, &prompt, from_composer) { return task; }
         let no_files = !from_composer || self.draft_files.files.is_empty();
         if no_files && starter::hold(self, &prompt, from_composer) { return Task::none(); }
-        if (from_composer && self.draft_files.pending > 0) || (prompt.is_empty() && no_files) { return Task::none(); }
+        if prompt.is_empty() && no_files { return Task::none(); }
         self.submit_gateway_prompt(prompt, from_composer)
     }
     fn palette_context(&self) -> commands::Context {
@@ -1226,7 +1242,34 @@ impl Mercury {
         }
         Task::none()
     }
-    fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status) -> Task<Message> {
+    /// ⌘W/Ctrl+W typed in `window`: the HUD leaves HUD mode, a repeat or a chord
+    /// landing as focus arrives is swallowed, Quick Entry dismisses itself,
+    /// and only the main window can close a chat tab.
+    fn close_tab_key(&mut self, window: iced::window::Id, event: &keyboard::Event) -> Task<Message> {
+        let repeated = matches!(event, keyboard::Event::KeyPressed { repeat: true, .. });
+        let since_focus = self.key_clock.since_focus(window, std::time::Instant::now());
+        let in_hud = self.hud.on && self.hud.window == Some(window);
+        match window_keys::close_key_action(in_hud, repeated, since_focus) {
+            window_keys::CloseKey::LeaveHud => self.update(Message::Hud(hud::Action::Toggle)),
+            window_keys::CloseKey::Swallow => Task::none(),
+            window_keys::CloseKey::CloseTab if self.quick_entry.window == Some(window) =>
+                self.update(Message::QuickEntry(quick_entry::Action::Dismiss)),
+            window_keys::CloseKey::CloseTab if self.webview.window != Some(window) => Task::none(),
+            window_keys::CloseKey::CloseTab => self.current.as_ref().map(|current| current.id.clone())
+                .map(|id| self.tab_action(tabs::Action::Close(id))).unwrap_or_else(Task::none),
+        }
+    }
+    fn window_input(&mut self, window: iced::window::Id, input: window_keys::Input) -> Task<Message> {
+        match input {
+            window_keys::Input::Key(event, status) => self.dispatch_keyboard(event, status, window),
+            window_keys::Input::Focus => {
+                self.key_clock.note_focus(window, std::time::Instant::now());
+                Task::none()
+            }
+        }
+    }
+
+    fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
@@ -1255,7 +1298,7 @@ impl Mercury {
                 Action::NewTab => self.update(Message::NewChat),
                 Action::NextSession => self.tab_action(tabs::Action::Next(true)),
                 Action::PreviousSession => self.tab_action(tabs::Action::Next(false)),
-                Action::CloseTab => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.tab_action(tabs::Action::Close(id))).unwrap_or_else(Task::none),
+                Action::CloseTab => return self.close_tab_key(window, &event),
                 Action::ReopenTab => self.tab_action(tabs::Action::Reopen),
                 Action::Settings => self.update(Message::Navigate(Screen::Provider)),
                 Action::Capabilities => self.update(Message::Navigate(Screen::Tools)),
@@ -1313,6 +1356,8 @@ impl Mercury {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
+        #[cfg(feature = "ui-test")]
+        let task = journey::observe(self, task);
         let stream_mode = self.stream_pacing_mode();
         self.stream_mode.send_if_modified(|old| {
             if *old == stream_mode { return false; }
@@ -1442,8 +1487,21 @@ impl Mercury {
         Task::none()
     }
 
-    fn open_local_result(&mut self, id: &str) {
+    fn local_schedule(&mut self, action: scheduled::Action) -> Task<Message> {
+        use scheduled::Action::{InboxRun, InboxSelect};
+        if self.screen != Screen::Cron && matches!(action, InboxRun(..) | InboxSelect(..)) {
+            return Task::none();
+        }
+        self.scheduled.update(action, self.config.clone()).map(Message::Scheduled)
+    }
+
+    fn open_local_result(&mut self, id: &str, inbox: Option<(u64, String)>) {
         if self.remote_routines() { return; }
+        if let Some((scope, item)) = inbox
+            && (self.screen != Screen::Cron || !self.scheduled.inbox_chat(scope, &item, id))
+        {
+            return;
+        }
         if self.running { self.note(tr("Stop the current response before opening another session.")); }
         else if let Some(library) = &self.library && let Ok(summary) = library.session(id) { self.open_chat(summary); }
     }
@@ -1563,10 +1621,50 @@ impl Mercury {
         self.rename = None; self.attach_menu = false; self.layout_menu = false;
     }
 
+    fn statusbar_action(&mut self, action: statusbar::Action) -> Task<Message> {
+        use statusbar::{Action, Menu, plan_allowance};
+        if let Action::Allowance(action) = action { return self.allowance_action(action); }
+        let compact = matches!(action, Action::Compact);
+        let opens = matches!(action, Action::Context | Action::Resources);
+        if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) {
+            self.error(crate::tr_format!("Could not save status bar layout: {error}", "无法保存状态栏布局：{error}", "無法儲存狀態列版面：{error}"));
+        }
+        if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
+        match self.statusbar.menu {
+            Some(Menu::Context) if opens => self.allowance_action(plan_allowance::Action::Check),
+            Some(Menu::Resources) if opens => Task::perform(
+                async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() },
+                |gpu| Message::Statusbar(Action::Gpu(gpu)),
+            ),
+            _ => Task::none(),
+        }
+    }
+    /// Whether this chat's provider has a ChatGPT plan to show.
+    fn has_plan(&self) -> bool {
+        let config = self.composer_config();
+        mercury_engine::accounts::plan_allowance::applies(&config.base_url, &config.api_key)
+    }
+    /// Check the plan allowance or take an answer. This never changes the provider or buys anything.
+    fn allowance_action(&mut self, action: statusbar::plan_allowance::Action) -> Task<Message> {
+        use mercury_engine::accounts::plan_allowance::{account, read};
+        use statusbar::plan_allowance;
+        let account = (self.has_plan() && !self.chat.is_remote()).then(account).flatten();
+        let state = &mut self.statusbar.allowance;
+        let request = match action {
+            plan_allowance::Action::Check => state.begin(account.as_deref()),
+            plan_allowance::Action::Checked(request, answer) => {
+                state.settle(request, answer, account.as_deref());
+                None
+            }
+        };
+        let Some(request) = request else { return Task::none() };
+        Task::perform(async { read().await.map_err(|error| error.to_string()) }, move |answer|
+            Message::Statusbar(statusbar::Action::Allowance(plan_allowance::Action::Checked(request, answer))))
+    }
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
-            Message::GlobalKey(event, status) => return self.dispatch_keyboard(event, status),
+            Message::WindowInput(window, input) => return self.window_input(window, input),
             Message::FocusCommands => return self.focus_commands(),
             Message::Shortcuts(message) => return self.shortcuts.update(message).map(Message::Shortcuts),
             Message::Vault(message) => return profiles::with_owner(self, |app| vault::update(app, message)),
@@ -2183,10 +2281,8 @@ impl Mercury {
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
             Message::Scheduled(scheduled::Action::Remote(_)) => {}
-            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => self.open_local_result(&id),
-            Message::Scheduled(action) => {
-                return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
-            }
+            Message::Scheduled(scheduled::Action::OpenRunChat(id, inbox)) => self.open_local_result(&id, inbox),
+            Message::Scheduled(action) => return self.local_schedule(action),
             Message::LocalGateway(action) => {
                 if matches!(action, local_gateway::Action::Stop | local_gateway::Action::Restart) {
                     accounts::sign_in::gateway_down(self);
@@ -2474,15 +2570,7 @@ impl Mercury {
                     return self.refresh_approval(false);
                 }
             }
-            Message::Statusbar(action) => {
-                let compact = matches!(action, statusbar::Action::Compact);
-                let resources = matches!(action, statusbar::Action::Resources);
-                if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) { self.error(crate::tr_format!("Could not save status bar layout: {error}", "无法保存状态栏布局：{error}", "無法儲存狀態列版面：{error}")); }
-                if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
-                if resources && self.statusbar.menu == Some(statusbar::Menu::Resources) {
-                    return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
-                }
-            }
+            Message::Statusbar(action) => return self.statusbar_action(action),
             Message::Appearance(action) => {
                 let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
                 let language = i18n::language();
@@ -2539,9 +2627,13 @@ impl Mercury {
     }
 }
 
-fn palette_keyboard_event(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
-    let iced::Event::Keyboard(event) = event else { return None; };
-    Some(Message::GlobalKey(event, status))
+fn window_input_event(event: iced::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
+    let input = match event {
+        iced::Event::Keyboard(event) => window_keys::Input::Key(event, status),
+        iced::Event::Window(iced::window::Event::Focused) => window_keys::Input::Focus,
+        _ => return None,
+    };
+    Some(Message::WindowInput(window, input))
 }
 
 /// Ctrl+V with an image on the clipboard: an attachment, not text. The text editor owns the key,

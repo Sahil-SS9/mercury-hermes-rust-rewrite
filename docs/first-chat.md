@@ -47,6 +47,8 @@ If Mercury confirms the selected local model accepts only text, an image stays i
 
 Open **Context usage** in the status bar to see the estimated size of the conversation. **Your messages** includes expanded file references and attached text or images. Once earlier turns are summarized, their files count toward the summary only through the summary text.
 
+A chat that runs on your saved ChatGPT sign-in also shows a **Plan allowance** there. It is the plan's own limit and is separate from the size of the conversation. Mercury checks it when you open the panel. If a check fails, the allowance is shown as unavailable, because it is unknown and not used up. A limit stays on screen until a later check of the same account confirms it has lifted. **Review fallback models** opens the model settings and changes nothing by itself. A chat on another gateway uses that gateway's sign-in, so its allowance is not shown.
+
 In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
@@ -114,6 +116,10 @@ A paste goes only to the terminal connection where you requested it. If another 
 ## Check which build a machine runs
 
 **Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
+
+## Follow a local routine result
+
+In **Routines → Inbox**, select a result. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
 
 ## Follow a remote routine result
 

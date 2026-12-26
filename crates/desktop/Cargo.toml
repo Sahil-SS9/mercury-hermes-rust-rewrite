@@ -16,7 +16,7 @@ pdf-pages = ["dep:mercury-document-plugin"]
 portal-billing = ["dep:mercury-portal-billing-plugin"]
 reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
 embedded-herdr = ["mercury-engine/embedded-herdr"]
-ui-test = []
+ui-test = ["windows-sys/Win32_System_ProcessStatus"]
 video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
