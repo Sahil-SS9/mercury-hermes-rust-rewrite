@@ -187,6 +187,13 @@ struct ObservationReview {
     started: Notify,
     finish: Notify,
 }
+impl ObservationReview {
+    async fn wait_for_admission(&self) {
+        if self.hold_next_reply.swap(false, Ordering::AcqRel) {
+            self.finish.notified().await;
+        }
+    }
+}
 impl Drop for Provider {
     fn drop(&mut self) {
         self.task.abort();
@@ -312,9 +319,7 @@ async fn model(
     if let Some(schema) = request["response_format"].get("json_schema") {
         return structured_model(&memory_requests, &headers, &review, &request, schema).await;
     }
-    if review.hold_next_reply.swap(false, Ordering::AcqRel) {
-        review.finish.notified().await;
-    }
+    review.wait_for_admission().await;
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let send = |delta, finish| {
