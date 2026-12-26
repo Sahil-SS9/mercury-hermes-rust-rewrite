@@ -61,7 +61,7 @@ fn command(path: &Path) -> Result<Vec<OsString>> {
             let host = crate::plugins::python_host().context("This build has no Python to run the script with")?;
             vec![host.into(), "run".into(), path.into()]
         }
-        "sh" | "bash" => vec![processes::shell()?.into(), processes::bash_path(path).into()],
+        "sh" | "bash" => vec![processes::shell()?.into(), processes::bash_path(path)],
         #[cfg(windows)]
         "ps1" => vec!["powershell.exe".into(), "-NoProfile".into(), "-NonInteractive".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), path.into()],
         #[cfg(windows)]
@@ -334,6 +334,7 @@ mod tests {
         assert_eq!(output.text, "hello");
     }
 
+    #[cfg(windows)]
     #[test]
     fn shell_paths_lose_the_windows_prefix() {
         let cases = [
@@ -357,6 +358,7 @@ mod tests {
         let cases = [
             (r"\\?\C:\profiles\alpha\scripts\report.sh", "C:/profiles/alpha/scripts/report.sh"),
             (r"\\?\C:\report.sh", "C:/report.sh"),
+            (r"\\?\UNC\server\share\report.sh", "//server/share/report.sh"),
             (r"\\?\a\b.sh", "a/b.sh"),
             (r"C:\profiles\alpha\report.sh", "C:/profiles/alpha/report.sh"),
             (r"\\?", "//?"),
@@ -369,9 +371,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_shell_paths_keep_backslashes() {
+        use std::os::unix::ffi::OsStrExt;
+        let script = std::ffi::OsStr::from_bytes(b"/tmp/\xff/report.sh");
+        let argv = command(Path::new(script)).unwrap();
+        assert_eq!(argv[1], script);
         let cases = [
             (r"/srv/a\b.sh", r"/srv/a\b.sh"),
-            (r"\\?\srv\a.sh", r"srv\a.sh"),
+            (r"\\?\srv\a.sh", r"\\?\srv\a.sh"),
             (r"\\?x", r"\\?x"),
             (r"\\?", r"\\?"),
         ];

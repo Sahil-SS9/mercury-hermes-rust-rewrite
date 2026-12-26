@@ -1056,14 +1056,17 @@ pub(crate) fn shell() -> Result<PathBuf> {
 
 /// A path the way Git Bash accepts it: without the `\\?\` prefix, and with forward slashes
 /// on Windows where Git Bash reads `?` as a wildcard and drops backslashes.
-pub(crate) fn bash_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    if cfg!(windows) {
-        s.replace('\\', "/")
-    } else {
-        s.to_owned()
+pub(crate) fn bash_path(path: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+            return format!("//{}", share.replace('\\', "/")).into();
+        }
+        s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/").into()
     }
+    #[cfg(not(windows))]
+    path.into()
 }
 
 // Pass the user command and state path as separate argv entries. Snapshot only
