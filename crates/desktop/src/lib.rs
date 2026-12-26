@@ -1082,10 +1082,16 @@ impl Mercury {
             self.note(tr("Wait for the chat history update to finish."));
             return Task::none();
         }
+        // A pending attachment belongs to this draft: Enter cannot submit or run a
+        // slash command until staging finishes, and the notice says why.
+        if from_composer && self.draft_files.pending > 0 {
+            self.note(tr("Adding attachment…"));
+            return Task::none();
+        }
         if let Some(task) = slash::run_with_origin(self, &prompt, from_composer) { return task; }
         let no_files = !from_composer || self.draft_files.files.is_empty();
         if no_files && starter::hold(self, &prompt, from_composer) { return Task::none(); }
-        if (from_composer && self.draft_files.pending > 0) || (prompt.is_empty() && no_files) { return Task::none(); }
+        if prompt.is_empty() && no_files { return Task::none(); }
         self.submit_gateway_prompt(prompt, from_composer)
     }
     fn palette_context(&self) -> commands::Context {
