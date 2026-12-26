@@ -161,7 +161,7 @@ fn plan_identity_follows_the_active_cli_account() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
             .env("MERCURY_DATA_DIR", root.path().join("data"))
-            .env("HERMES_HOME", root.path())
+            .env(super::super::UPSTREAM_HOME_ENV, root.path())
             .arg("--exact")
             .arg(std::thread::current().name().unwrap())
             .status().unwrap();
