@@ -186,7 +186,8 @@ async fn a_long_profile_hands_the_core_command_a_short_hc_socket() -> Result<()>
     match socket {
         Some(path) => {
             assert!(socket::fits(&path, socket::socket_limit()), "{path:?}");
-            assert!(path.starts_with("/tmp/mercury"), "{path:?}");
+            let session = &core.session;
+            assert_eq!(path, PathBuf::from(format!("/tmp/mercury-{session}/{session}.sock")));
         }
         None => assert!(
             runtime.is_some() || socket::run_user_dir(unsafe { libc::getuid() }).is_dir(),
