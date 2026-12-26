@@ -26,14 +26,12 @@ fn renderer() -> iced::Renderer {
     block_on(iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))).unwrap()
 }
 
-fn api_keys_page() -> Mercury {
-    let (mut app, _boot) = Mercury::new();
+fn open_provider_settings(app: &mut Mercury) {
     let _ = app.update(Message::Onboarding(crate::onboarding::Action::Close));
     app.config.base_url = "https://api.example.com/v1".into();
     app.config.kind = Default::default();
     let _ = app.update(Message::SettingsView(settings::View::ApiKeys));
     assert_eq!(app.screen, Screen::Provider);
-    app
 }
 
 /// Run an operation the way the iced shell does, following each link of the chain.
@@ -87,7 +85,8 @@ fn press(app: &mut Mercury, modifiers: Modifiers) -> Option<Box<dyn Operation>> 
 #[test]
 fn tab_walks_the_settings_fields_wraps_and_reveals_them() {
     isolated_ui_test(|| {
-        let mut app = api_keys_page();
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
         let forward: Vec<_> = (0..8).map(|_| press(&mut app, Modifiers::empty()).expect("Tab moves focus")).collect();
         let back: Vec<_> = (0..8).map(|_| press(&mut app, Modifiers::SHIFT).expect("Shift+Tab moves focus")).collect();
         let mut renderer = renderer();
@@ -136,7 +135,8 @@ fn walk(app: &mut Mercury, modifiers: Modifiers, presses: usize) -> Vec<Vec<usiz
 #[test]
 fn a_running_turn_takes_its_read_only_fields_out_of_the_order_both_ways() {
     isolated_ui_test(|| {
-        let mut app = api_keys_page();
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
         // The search box, then the endpoint's name, key and model.
         assert_eq!(walk(&mut app, Modifiers::empty(), 5), [[0], [1], [2], [3], [0]]);
         app.running = true;
@@ -149,10 +149,18 @@ fn a_running_turn_takes_its_read_only_fields_out_of_the_order_both_ways() {
         for view in [settings::View::CustomEndpoints, settings::View::Models] {
             app.running = false;
             let _ = app.update(Message::SettingsView(view));
+            // Exercise optional settings controls as well as the default fields.
+            app.config.kind = mercury_engine::ProviderKind::CliProxyApi;
+            app.config.model = "fixture".into();
+            app.models.catalog = vec![mercury_engine::models::Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["temperature".into(), "max_tokens".into()],
+                ..Default::default()
+            }];
             let idle = walk(&mut app, Modifiers::empty(), 12).into_iter().collect::<std::collections::BTreeSet<_>>();
             app.running = true;
             let busy = walk(&mut app, Modifiers::empty(), 12).into_iter().collect::<std::collections::BTreeSet<_>>();
-            assert!(idle.len() > 1 && busy.len() == 1, "{idle:?} {busy:?}");
+            assert!(idle.len() >= 4 && busy.len() == 1, "{idle:?} {busy:?}");
         }
     });
 }
@@ -160,7 +168,8 @@ fn a_running_turn_takes_its_read_only_fields_out_of_the_order_both_ways() {
 #[test]
 fn a_field_that_becomes_read_only_while_focused_gives_the_focus_up() {
     isolated_ui_test(|| {
-        let mut app = api_keys_page();
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
         let mut renderer = renderer();
         let size = Size::new(900.0, 700.0);
         let steps: Vec<_> = (0..2).map(|_| press(&mut app, Modifiers::empty()).unwrap()).collect();
@@ -180,7 +189,8 @@ fn a_field_that_becomes_read_only_while_focused_gives_the_focus_up() {
 #[test]
 fn shift_tab_starts_at_the_last_field_and_views_outside_settings_are_left_alone() {
     isolated_ui_test(|| {
-        let mut app = api_keys_page();
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
         let mut renderer = renderer();
         let last = press(&mut app, Modifiers::SHIFT).unwrap();
         let mut ui = UserInterface::build(app.view(), Size::new(900.0, 700.0), Cache::new(), &mut renderer);
@@ -200,7 +210,8 @@ fn shift_tab_starts_at_the_last_field_and_views_outside_settings_are_left_alone(
 #[test]
 fn tab_belongs_to_the_page_only_when_nothing_covers_it() {
     isolated_ui_test(|| {
-        let mut app = api_keys_page();
+        let (mut app, _boot) = Mercury::new();
+        open_provider_settings(&mut app);
         let plain = tab(Modifiers::empty());
         assert!(app.settings_tab(&plain, Status::Ignored).is_some());
         assert!(app.settings_tab(&plain, Status::Captured).is_none(), "a widget already used the key");
