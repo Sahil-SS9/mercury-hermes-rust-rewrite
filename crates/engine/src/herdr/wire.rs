@@ -53,10 +53,20 @@ async fn read_line(r: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     Ok(serde_json::from_slice(&data)?)
 }
 /// Core reports a refusal on stderr and exits without answering. Keep a bounded head of
-/// it so the caller can name the reason instead of an empty response.
-async fn stderr_tail(stderr: impl AsyncRead + Unpin) -> String {
+/// it for the caller, and keep draining until EOF so a verbose Core never blocks on a
+/// full pipe or gets EPIPE because the read end closed early.
+async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> String {
     let mut text = Vec::new();
-    let _ = stderr.take(STDERR_LIMIT as u64).read_to_end(&mut text).await;
+    let mut chunk = [0u8; 512];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = STDERR_LIMIT - text.len();
+                text.extend_from_slice(&chunk[..read.min(room)]);
+            }
+        }
+    }
     String::from_utf8_lossy(&text).into_owned()
 }
 
@@ -255,6 +265,29 @@ mod tests {
         let text = stderr_tail(&long[..]).await;
         assert_eq!(text.len(), 4096, "only a bounded head is kept");
         assert!(text.bytes().all(|byte| byte == b'e'));
+    }
+
+    #[tokio::test]
+    async fn the_stderr_reader_keeps_draining_after_its_bounded_head() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let reader = tokio::spawn(stderr_tail(reader));
+        let first = vec![b'a'; 5000];
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(&first))
+            .await
+            .expect("the head reader must drain while the pipe stays open")
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(b"after the limit"))
+            .await
+            .expect("a later write must still reach a drained pipe")
+            .unwrap();
+        drop(writer);
+        let text = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("the reader must finish at EOF")
+            .unwrap();
+        assert_eq!(text.len(), 4096, "only a bounded head is kept");
+        assert!(text.bytes().all(|byte| byte == b'a'), "the head is the first bytes");
     }
 
     #[tokio::test]
