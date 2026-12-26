@@ -183,6 +183,18 @@ fn a_close_chord_landing_as_focus_arrives_is_swallowed() {
         let _ = app.update(Message::SelectChat(second.id.clone()));
         let main = app.webview.window.unwrap();
         let open = app.tabs.entries.len();
+        let quick = iced::window::Id::unique();
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(quick)));
+        let _ = app.update(Message::WindowFocus(quick));
+        let _ = app.update(key(quick, "w", keyboard::Modifiers::COMMAND));
+        assert_eq!(app.quick_entry.window, Some(quick), "focus grace applies to Quick Entry");
+        std::thread::sleep(Duration::from_millis(220));
+        let _ = app.update(key(quick, "w", keyboard::Modifiers::COMMAND));
+        assert_eq!(app.quick_entry.window, None);
+        assert_eq!(app.tabs.entries.len(), open, "Quick Entry owns its close");
+        let _ = app.update(key(quick, "w", keyboard::Modifiers::COMMAND));
+        assert_eq!(app.tabs.entries.len(), open, "a stale window cannot close the current chat");
+
         let _ = app.update(Message::WindowFocus(main));
         let _ = app.update(key(main, "w", keyboard::Modifiers::COMMAND));
         assert_eq!(app.tabs.entries.len(), open, "a chord right after focus belongs to the previous app");
