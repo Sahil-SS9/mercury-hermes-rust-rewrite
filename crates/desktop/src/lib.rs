@@ -91,6 +91,8 @@ mod ui_performance;
 mod screens;
 #[cfg(test)]
 mod partial_redraw_tests;
+#[cfg(test)]
+mod plan_allowance_tests;
 mod hud;
 mod accounts;
 mod webhooks;
@@ -1612,6 +1614,46 @@ impl Mercury {
         if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
     }
 
+    fn statusbar_action(&mut self, action: statusbar::Action) -> Task<Message> {
+        use statusbar::{Action, Menu, plan_allowance};
+        if let Action::Allowance(action) = action { return self.allowance_action(action); }
+        let compact = matches!(action, Action::Compact);
+        let opens = matches!(action, Action::Context | Action::Resources);
+        if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) {
+            self.error(crate::tr_format!("Could not save status bar layout: {error}", "无法保存状态栏布局：{error}", "無法儲存狀態列版面：{error}"));
+        }
+        if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
+        match self.statusbar.menu {
+            Some(Menu::Context) if opens => self.allowance_action(plan_allowance::Action::Check),
+            Some(Menu::Resources) if opens => Task::perform(
+                async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() },
+                |gpu| Message::Statusbar(Action::Gpu(gpu)),
+            ),
+            _ => Task::none(),
+        }
+    }
+    /// Whether this chat's provider has a ChatGPT plan to show.
+    fn has_plan(&self) -> bool {
+        let config = self.composer_config();
+        mercury_engine::accounts::plan_allowance::applies(&config.base_url, &config.api_key)
+    }
+    /// Check the plan allowance or take an answer. This never changes the provider or buys anything.
+    fn allowance_action(&mut self, action: statusbar::plan_allowance::Action) -> Task<Message> {
+        use mercury_engine::accounts::plan_allowance::{account, read};
+        use statusbar::plan_allowance;
+        let account = (self.has_plan() && !self.chat.is_remote()).then(account).flatten();
+        let state = &mut self.statusbar.allowance;
+        let request = match action {
+            plan_allowance::Action::Check => state.begin(account.as_deref()),
+            plan_allowance::Action::Checked(request, answer) => {
+                state.settle(request, answer, account.as_deref());
+                None
+            }
+        };
+        let Some(request) = request else { return Task::none() };
+        Task::perform(async { read().await.map_err(|error| error.to_string()) }, move |answer|
+            Message::Statusbar(statusbar::Action::Allowance(plan_allowance::Action::Checked(request, answer))))
+    }
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -2523,15 +2565,7 @@ impl Mercury {
                     return self.refresh_approval(false);
                 }
             }
-            Message::Statusbar(action) => {
-                let compact = matches!(action, statusbar::Action::Compact);
-                let resources = matches!(action, statusbar::Action::Resources);
-                if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) { self.error(crate::tr_format!("Could not save status bar layout: {error}", "无法保存状态栏布局：{error}", "無法儲存狀態列版面：{error}")); }
-                if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
-                if resources && self.statusbar.menu == Some(statusbar::Menu::Resources) {
-                    return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
-                }
-            }
+            Message::Statusbar(action) => return self.statusbar_action(action),
             Message::Appearance(action) => {
                 let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
                 let language = i18n::language();
