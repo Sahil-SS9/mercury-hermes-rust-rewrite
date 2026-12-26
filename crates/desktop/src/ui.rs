@@ -811,7 +811,7 @@ impl Mercury {
         Some(body.push(actions).into())
     }
 
-    fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
+    pub(super) fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
         let p = palette(self.dark);
         let mut content = column![].spacing(2);
         let heading = |label: &'static str| container(text(label).size(11).font(medium()).color(p.muted)).padding([5, 8]);

@@ -129,3 +129,16 @@ fn each_line_says_what_is_known() {
     state = State { loading: true, ..Default::default() };
     assert!(lines(&state, true, at(0)).is_empty(), "nothing is claimed while the first check runs");
 }
+
+#[test]
+fn switching_back_rejects_a_late_error_and_formats_the_reset_in_local_time() {
+    let mut state = State::default();
+    let old = state.begin(Some("a")).unwrap();
+    state.begin(Some("b")).unwrap();
+    let current = state.begin(Some("a")).unwrap();
+    assert_ne!(old, current);
+    state.settle(old, Err("stale".into()), Some("a"));
+    assert!(state.loading() && state.error.is_none());
+    assert_eq!(moment(RESET), Some(at(RESET).with_timezone(&Local).format(tr("%a %b %-d, %H:%M")).to_string()));
+    assert_eq!(moment(i64::MAX), None);
+}

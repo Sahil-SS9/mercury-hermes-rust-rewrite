@@ -78,6 +78,7 @@ fn window_and_plan_fields_accept_only_plain_values() {
 
 #[test]
 fn only_the_saved_chatgpt_sign_in_has_a_plan() {
+    assert_eq!(MAX_REPLY, 65_536);
     assert!(applies("https://chatgpt.com/backend-api/codex", ""));
     assert!(!applies("https://chatgpt.com/backend-api/codex", "typed-key"));
     assert!(!applies("https://api.x.ai/v1", ""));
@@ -96,7 +97,7 @@ async fn backend() -> (String, Arc<Mutex<Vec<String>>>) {
             match bearer.as_str() {
                 "expired" => StatusCode::UNAUTHORIZED.into_response(),
                 "busy" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                "large" => vec![b' '; MAX_REPLY + 1].into_response(),
+                "large" => vec![b' '; 65_537].into_response(),
                 "broken" => "not json".into_response(),
                 _ => Json(reply(10.0, 20.0, true)).into_response(),
             }
@@ -150,4 +151,32 @@ async fn a_failed_check_is_an_error_that_names_no_token() {
     let two = read_from(&url, RequestCredential::borrowed("two".into())).await.unwrap();
     assert_ne!(one.account, two.account);
     assert!(!one.account.contains("one"));
+}
+
+#[test]
+fn plan_identity_follows_the_active_cli_account() {
+    const CHILD: &str = "MERCURY_TEST_ALLOWANCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .env("MERCURY_DATA_DIR", root.path().join("data"))
+            .env("HERMES_HOME", root.path())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(account(), None);
+    let auth = super::super::upstream_home().unwrap().join("auth.json");
+    let mut output = std::fs::File::create_new(auth).unwrap();
+    for token in ["first", "second"] {
+        use std::io::{Seek, Write};
+        output.rewind().unwrap();
+        output.set_len(0).unwrap();
+        let credentials = json!({"providers":{(ACCOUNT):{"access_token":token,"expires_at":super::super::now() + 3600}}});
+        output.write_all(credentials.to_string().as_bytes()).unwrap();
+        assert_eq!(account(), Some(RequestCredential::borrowed(token.into()).identity()));
+    }
 }

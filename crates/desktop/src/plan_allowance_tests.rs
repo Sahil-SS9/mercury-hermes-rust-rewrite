@@ -60,6 +60,7 @@ fn opening_the_popup_asks_only_for_a_signed_in_plan() {
         std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
         let expires = chrono::Utc::now().timestamp() + 3600;
         std::fs::write(&auth, serde_json::json!({"providers":{"openai-codex":{"access_token":"fixture","expires_at":expires}}}).to_string()).unwrap();
+        assert_eq!(app.statusbar_action(statusbar::Action::Tick).units(), 0, "a tick must not check the plan");
         let closed = app.update(Message::Statusbar(statusbar::Action::Context));
         assert_eq!((app.statusbar.menu, closed.units()), (None, 0), "closing asks nothing");
         let opened = app.update(Message::Statusbar(statusbar::Action::Context));
@@ -94,5 +95,24 @@ fn a_remote_chat_never_shows_this_computers_plan() {
         let shown = element_texts(app.plan_allowance().expect("the section explains why it is empty"));
         assert!(shown.iter().any(|line| line.starts_with("Unavailable here")), "{shown:?}");
         assert!(!shown.contains(&"plus".into()) && !shown.iter().any(|line| line.contains("limit")), "{shown:?}");
+    });
+}
+
+#[test]
+fn compact_needs_idle_history_and_only_opening_resources_samples_the_gpu() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let compact = |app: &Mercury| click_label(app.statusbar_popup(statusbar::Menu::Context), "Compact conversation");
+        assert!(compact(&app).is_empty());
+        app.history.turns.push(mercury_engine::Turn {
+            message_times: vec![], prompt: "a prior question".into(), context: String::new(),
+            model: "fixture".into(), attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
+        });
+        assert!(matches!(compact(&app).as_slice(), [Message::Statusbar(statusbar::Action::Compact)]));
+        app.running = true;
+        assert!(compact(&app).is_empty());
+        assert!(app.statusbar_action(statusbar::Action::Resources).units() > 0);
+        assert_eq!(app.statusbar_action(statusbar::Action::Gpu(None)).units(), 0);
+        assert_eq!(app.statusbar_action(statusbar::Action::Resources).units(), 0);
     });
 }
