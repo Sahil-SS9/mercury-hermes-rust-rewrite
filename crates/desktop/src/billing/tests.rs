@@ -75,6 +75,10 @@ mod plugin {
         settle(&mut state, first, Ok(("a".into(), balance("5"))), who("b"));
         assert!(!state.loading && state.overview.is_none());
 
+        let mismatched = begin(&mut state, who("b")).unwrap();
+        settle(&mut state, mismatched, Ok(("a".into(), balance("5"))), who("b"));
+        assert!(!state.loading && state.overview.is_none(), "the response must also name the signed-in account");
+
         let second = begin(&mut state, who("b")).unwrap();
         settle(&mut state, first, Ok(("b".into(), balance("5"))), who("b"));
         assert!(state.loading && state.overview.is_none(), "an older reply does not end the newer request");
