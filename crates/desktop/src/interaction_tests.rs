@@ -122,6 +122,7 @@ mod archive_restore;
 mod import_tests;
 #[path = "interaction_tests/remote_inbox_tests.rs"]
 mod remote_inbox;
+mod approval_reconnect_tests;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(
@@ -363,6 +364,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     a.dispatch(Message::Close);
     drop(a);
     b.until(|app| !app.approvals.is_empty()).await;
+    let late = approval_reconnect_tests::rejoin(&b).await;
     b.dispatch(Message::OpenCommands);
     b.dispatch(Message::Commands(commands::Message::Query("Allow once".into())));
     assert_eq!(b.app.commands.selected_command(), Some(commands::Command::Decide(true)));
@@ -386,6 +388,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
             .count(),
         1
     );
+    approval_reconnect_tests::settled(late, &b).await;
     let expected = b.app.history.clone();
     let summary = b.app.current.clone().unwrap();
     b.dispatch(Message::Close);
@@ -1173,7 +1176,7 @@ fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboa
     fn press(app: &mut Mercury, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
         let _ = app.dispatch_keyboard(keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
-            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false }, iced::event::Status::Ignored);
+            location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false }, iced::event::Status::Ignored, iced::window::Id::unique());
     }
     let page = |app: &mut Mercury, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
     isolated_ui_test(|| {

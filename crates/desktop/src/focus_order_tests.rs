@@ -74,7 +74,7 @@ fn fields(ui: &mut Ui<'_>, renderer: &iced::Renderer) -> Fields {
 
 /// Press Tab in the app and apply whatever it asks of the widgets.
 fn press(app: &mut Mercury, modifiers: Modifiers) -> Option<Box<dyn Operation>> {
-    let task = app.dispatch_keyboard(tab(modifiers), Status::Ignored);
+    let task = app.dispatch_keyboard(tab(modifiers), Status::Ignored, app.webview.window.unwrap());
     let mut stream = iced_runtime::task::into_stream(task)?;
     match block_on(stream.next()) {
         Some(iced_runtime::Action::Widget(operation)) => Some(operation),
@@ -213,10 +213,12 @@ fn tab_belongs_to_the_page_only_when_nothing_covers_it() {
         let (mut app, _boot) = Mercury::new();
         open_provider_settings(&mut app);
         let plain = tab(Modifiers::empty());
-        assert!(app.settings_tab(&plain, Status::Ignored).is_some());
-        assert!(app.settings_tab(&plain, Status::Captured).is_none(), "a widget already used the key");
+        let main = app.webview.window.unwrap();
+        assert!(app.settings_tab(&plain, Status::Ignored, iced::window::Id::unique()).is_none(), "Tab from another window");
+        assert!(app.settings_tab(&plain, Status::Ignored, main).is_some());
+        assert!(app.settings_tab(&plain, Status::Captured, main).is_none(), "a widget already used the key");
         for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO, Modifiers::CTRL | Modifiers::SHIFT] {
-            assert!(app.settings_tab(&tab(modifiers), Status::Ignored).is_none(), "{modifiers:?}");
+            assert!(app.settings_tab(&tab(modifiers), Status::Ignored, main).is_none(), "{modifiers:?}");
         }
         let covers: [fn(&mut Mercury, bool); 6] = [
             |app, open| app.models.picker = open,
@@ -228,22 +230,22 @@ fn tab_belongs_to_the_page_only_when_nothing_covers_it() {
         ];
         for (index, cover) in covers.into_iter().enumerate() {
             cover(&mut app, true);
-            assert!(app.settings_tab(&plain, Status::Ignored).is_none(), "cover {index}");
+            assert!(app.settings_tab(&plain, Status::Ignored, main).is_none(), "cover {index}");
             cover(&mut app, false);
         }
         let home = app.library.as_ref().unwrap().root().join("bot");
         let _ = app.update(Message::BotScreen(crate::bot_screen::Action::OpenLive("bot".into(), home)));
-        assert!(app.settings_tab(&plain, Status::Ignored).is_none(), "the bot's desktop gets the key");
+        assert!(app.settings_tab(&plain, Status::Ignored, main).is_none(), "the bot's desktop gets the key");
         let _ = app.update(Message::BotScreen(crate::bot_screen::Action::CloseLive));
-        assert!(app.settings_tab(&plain, Status::Ignored).is_some());
+        assert!(app.settings_tab(&plain, Status::Ignored, main).is_some());
         let _ = app.update(Message::OpenCommands);
-        assert!(app.settings_tab(&plain, Status::Ignored).is_none(), "the palette reads its own keys");
+        assert!(app.settings_tab(&plain, Status::Ignored, main).is_none(), "the palette reads its own keys");
         let _ = app.update(Message::OpenCommands);
         for screen in [Screen::Chat, Screen::Terminal, Screen::Files] {
             app.screen = screen;
-            assert!(app.settings_tab(&plain, Status::Ignored).is_none());
+            assert!(app.settings_tab(&plain, Status::Ignored, main).is_none());
         }
         app.screen = Screen::Import;
-        assert!(app.settings_tab(&plain, Status::Ignored).is_some());
+        assert!(app.settings_tab(&plain, Status::Ignored, main).is_some());
     });
 }

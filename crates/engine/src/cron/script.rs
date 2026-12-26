@@ -61,7 +61,7 @@ fn command(path: &Path) -> Result<Vec<OsString>> {
             let host = crate::plugins::python_host().context("This build has no Python to run the script with")?;
             vec![host.into(), "run".into(), path.into()]
         }
-        "sh" | "bash" => vec![processes::shell()?.into(), path.into()],
+        "sh" | "bash" => vec![processes::shell()?.into(), processes::bash_path(path)],
         #[cfg(windows)]
         "ps1" => vec!["powershell.exe".into(), "-NoProfile".into(), "-NonInteractive".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), path.into()],
         #[cfg(windows)]
@@ -134,7 +134,7 @@ fn finished_output(mut bytes: Vec<u8>) -> String {
 /// Run a script to completion. `cancelled` is asked while it runs.
 pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<Output> {
     let path = resolve(profile, script)?;
-    let argv = command(&path)?;
+    let argv = processes::first_to_end(command(&path)?);
     let directory = workdir.map_or_else(|| path.parent().expect("a script has a folder").to_owned(), Path::to_owned);
     let mut command = CommandWrap::with_new(&argv[0], |command| {
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)
@@ -316,6 +316,74 @@ mod tests {
         let Preflight::Agent(prompt) = preflight(&store, &claim).await.unwrap() else { panic!("the agent runs") };
         assert!(prompt.len() <= crate::MAX_PROMPT_BYTES, "{}", prompt.len());
         assert!(prompt.ends_with(&"check".repeat(1000)), "the job's own prompt is kept whole");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_script_starts_with_the_highest_oom_score() {
+        crate::processes::oom_tests::lower_own_score().unwrap();
+        let dir = profile("score.sh", "sh -c 'cat /proc/self/oom_score_adj'");
+        let output = run(dir.path(), "score.sh", None, Duration::from_secs(30), || false).await.unwrap();
+        assert_eq!(output.text, "1000");
+    }
+
+    #[tokio::test]
+    async fn a_shell_script_runs_from_its_canonical_path() {
+        let dir = profile("report.sh", "echo hello");
+        let output = run(dir.path(), "report.sh", None, TIMEOUT, || false).await.unwrap();
+        assert_eq!(output.text, "hello");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_paths_lose_the_windows_prefix() {
+        let cases = [
+            (r"\\?\report.sh", "report.sh"),
+            (r"\\?\a/report.sh", "a/report.sh"),
+            (r"\\?\", ""),
+            (r"\\?\a", "a"),
+            (r"\\?\ab", "ab"),
+            ("/srv/alpha/scripts/report.sh", "/srv/alpha/scripts/report.sh"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_paths_use_forward_slashes() {
+        let argv = command(Path::new(r"\\?\C:\profiles\alpha\scripts\report.sh")).unwrap();
+        assert_eq!(argv.get(1), Some(&OsString::from("C:/profiles/alpha/scripts/report.sh")));
+        let cases = [
+            (r"\\?\C:\profiles\alpha\scripts\report.sh", "C:/profiles/alpha/scripts/report.sh"),
+            (r"\\?\C:\report.sh", "C:/report.sh"),
+            (r"\\?\UNC\server\share\report.sh", "//server/share/report.sh"),
+            (r"\\?\a\b.sh", "a/b.sh"),
+            (r"C:\profiles\alpha\report.sh", "C:/profiles/alpha/report.sh"),
+            (r"\\?", "//?"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_paths_keep_backslashes() {
+        use std::os::unix::ffi::OsStrExt;
+        let script = std::ffi::OsStr::from_bytes(b"/tmp/\xff/report.sh");
+        let argv = command(Path::new(script)).unwrap();
+        assert_eq!(argv[1], script);
+        let cases = [
+            (r"/srv/a\b.sh", r"/srv/a\b.sh"),
+            (r"\\?\srv\a.sh", r"\\?\srv\a.sh"),
+            (r"\\?x", r"\\?x"),
+            (r"\\?", r"\\?"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
+        }
     }
 
     #[cfg(unix)]

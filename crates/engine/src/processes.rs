@@ -11,8 +11,12 @@ mod group;
 #[path = "processes/group.windows.rs"]
 mod group;
 pub use controls::{ProcessCompletion, ProcessControls};
+mod oom;
+pub(crate) use oom::first_to_end;
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+pub(crate) mod oom_tests;
 mod pty;
 mod receipt;
 use pty::Input;
@@ -689,8 +693,10 @@ impl Registry {
         } else {
             Some(tempfile::NamedTempFile::new()?)
         };
-        let mut command = CommandWrap::with_new(&shell, |cmd| {
-            cmd.env_clear()
+        let argv = first_to_end(vec![shell.into_os_string()]);
+        let mut command = CommandWrap::with_new(&argv[0], |cmd| {
+            cmd.args(&argv[1..])
+                .env_clear()
                 .envs(&self.env)
                 .current_dir(&cwd)
                 .stdin(if a.background {
@@ -1048,13 +1054,19 @@ pub(crate) fn shell() -> Result<PathBuf> {
         .context("Local agent commands require Bash")
 }
 
-fn bash_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if cfg!(windows) {
-        s.trim_start_matches(r"\\?\").replace('\\', "/")
-    } else {
-        s.into_owned()
+/// A path the way Git Bash accepts it: without the `\\?\` prefix, and with forward slashes
+/// on Windows where Git Bash reads `?` as a wildcard and drops backslashes.
+pub(crate) fn bash_path(path: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(share) = s.strip_prefix(r"\\?\UNC\") {
+            return format!("//{}", share.replace('\\', "/")).into();
+        }
+        s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/").into()
     }
+    #[cfg(not(windows))]
+    path.into()
 }
 
 // Pass the user command and state path as separate argv entries. Snapshot only
