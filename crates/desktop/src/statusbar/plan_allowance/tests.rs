@@ -30,6 +30,12 @@ fn a_limit_holds_until_the_same_account_is_confirmed_clear() {
     let shown = lines(&state, true, at(RESET - 1));
     assert!(shown.iter().any(|line| line.starts_with("Limit reached")) && shown.contains(&"offline".to_owned()), "{shown:?}");
 
+    // The asynchronous credential lookup may have read B while A stayed selected.
+    let mismatched = state.begin(Some("a")).unwrap();
+    state.settle(mismatched, Ok(reading("b", 2.0, false)), Some("a"));
+    assert!(!state.loading());
+    assert_eq!(state.reading, Some(reading("a", 100.0, true)));
+
     let confirmed = state.begin(Some("a")).unwrap();
     assert_eq!(state.error, None);
     state.settle(confirmed, Ok(reading("a", 3.0, false)), Some("a"));

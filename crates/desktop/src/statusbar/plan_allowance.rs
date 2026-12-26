@@ -48,7 +48,8 @@ impl State {
         if request != self.request { return; }
         self.loading = false;
         match answer {
-            Ok(reading) => self.reading = Some(reading).filter(|reading| Some(reading.account.as_str()) == account),
+            Ok(reading) if Some(reading.account.as_str()) == account => self.reading = Some(reading),
+            Ok(_) => {}
             Err(error) => {
                 self.reading.take_if(|reading| !reading.allowance.limited);
                 self.error = Some(error);
