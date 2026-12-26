@@ -1054,11 +1054,16 @@ pub(crate) fn shell() -> Result<PathBuf> {
         .context("Local agent commands require Bash")
 }
 
-/// A path the way Git Bash accepts it: no `\\?\` prefix and forward slashes. Git Bash reads
-/// `?` as a wildcard and drops backslashes, so a canonical Windows path must be normalized.
+/// A path the way Git Bash accepts it: without the `\\?\` prefix, and with forward slashes
+/// on Windows where Git Bash reads `?` as a wildcard and drops backslashes.
 pub(crate) fn bash_path(path: &Path) -> String {
     let s = path.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.to_owned()
+    }
 }
 
 // Pass the user command and state path as separate argv entries. Snapshot only

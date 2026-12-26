@@ -335,22 +335,45 @@ mod tests {
     }
 
     #[test]
-    fn shell_scripts_hand_git_bash_a_path_without_the_windows_prefix() {
-        let argv = command(Path::new(r"\\?\C:\profiles\alpha\scripts\report.sh")).unwrap();
-        assert_eq!(argv.get(1), Some(&OsString::from("C:/profiles/alpha/scripts/report.sh")));
-    }
-
-    #[test]
-    fn shell_paths_lose_the_windows_prefix_and_use_forward_slashes() {
+    fn shell_paths_lose_the_windows_prefix() {
         let cases = [
-            (r"\\?\C:\profiles\alpha\scripts\report.sh", "C:/profiles/alpha/scripts/report.sh"),
-            (r"\\?\C:\report.sh", "C:/report.sh"),
-            (r"\\?", "//?"),
+            (r"\\?\report.sh", "report.sh"),
+            (r"\\?\a/report.sh", "a/report.sh"),
             (r"\\?\", ""),
             (r"\\?\a", "a"),
             (r"\\?\ab", "ab"),
-            (r"C:\profiles\alpha\report.sh", "C:/profiles/alpha/report.sh"),
             ("/srv/alpha/scripts/report.sh", "/srv/alpha/scripts/report.sh"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_paths_use_forward_slashes() {
+        let argv = command(Path::new(r"\\?\C:\profiles\alpha\scripts\report.sh")).unwrap();
+        assert_eq!(argv.get(1), Some(&OsString::from("C:/profiles/alpha/scripts/report.sh")));
+        let cases = [
+            (r"\\?\C:\profiles\alpha\scripts\report.sh", "C:/profiles/alpha/scripts/report.sh"),
+            (r"\\?\C:\report.sh", "C:/report.sh"),
+            (r"\\?\a\b.sh", "a/b.sh"),
+            (r"C:\profiles\alpha\report.sh", "C:/profiles/alpha/report.sh"),
+            (r"\\?", "//?"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_paths_keep_backslashes() {
+        let cases = [
+            (r"/srv/a\b.sh", r"/srv/a\b.sh"),
+            (r"\\?\srv\a.sh", r"srv\a.sh"),
+            (r"\\?x", r"\\?x"),
+            (r"\\?", r"\\?"),
         ];
         for (input, expected) in cases {
             assert_eq!(processes::bash_path(Path::new(input)), expected, "{input}");
