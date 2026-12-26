@@ -87,7 +87,7 @@ Command Code publishes no usage or balance API, so the Go-style meters are not s
 
 Sign in to Nous Portal and open **Settings → Billing** to read the balance, spending cap and other details your role can see. **Usage** in the sidebar and `/usage` open the same page. Mercury reads the details when you choose **Refresh billing details**. The page has no purchase or payment action. **Manage billing in Nous Portal** opens your browser.
 
-If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. A reply that arrives after the account changed is discarded.
+If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
 
 The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
 

@@ -3,7 +3,7 @@
 //! once, and a browser check the account service asks for opens in the user's browser.
 //! The engine (`mercury_engine::free_tier`) owns the identity; this is only its chrome.
 use crate::i18n::tr;
-use super::{Mercury, Message, Screen, settings};
+use super::{Mercury, Message, settings};
 use mercury_engine::{Config, free_tier::{FreeTier, Install, Status}, portal};
 use iced::{Subscription, Task};
 use serde_json::{Value, json};
@@ -101,7 +101,7 @@ pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             Err(_) => Task::none(),
         },
         Action::SignIn => {
-            let _ = app.update(Message::Navigate(Screen::Provider));
+            app.portal_connected = portal::is_available();
             app.update(Message::SettingsView(settings::View::Accounts))
         }
         Action::Poll => match app.chat_connection() {

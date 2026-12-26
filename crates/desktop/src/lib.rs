@@ -1557,6 +1557,12 @@ impl Mercury {
         if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
     }
 
+    fn prepare_navigation(&mut self) {
+        self.shortcuts.cancel_capture();
+        self.settings_navigation_open = false;
+        self.rename = None; self.attach_menu = false; self.layout_menu = false;
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -1845,10 +1851,7 @@ impl Mercury {
                 return Task::batch([leave, Task::done(Message::Navigate(screen))]);
             }
             Message::Navigate(screen) => {
-                self.shortcuts.cancel_capture();
-                self.settings_navigation_open = false;
-                if screen==Screen::Provider { self.portal_connected=portal::is_available(); }
-                self.rename = None; self.attach_menu = false; self.layout_menu = false;
+                self.prepare_navigation();
                 if screen == Screen::Webhooks { let _ = webhooks::update(self, webhooks::Action::Refresh); }
                 if screen == Screen::Profiles { let _ = profiles::update(self, profiles::Action::Refresh); }
                 if screen == Screen::Starmap { let _ = starmap::update(self, starmap::Action::Refresh); }
@@ -1873,6 +1876,7 @@ impl Mercury {
                     return Task::none();
                 }
                 self.screen = screen;
+                if screen == Screen::Provider { return settings::reopen(self); }
                 if screen == Screen::Pets { return pets::update(self, pets::Action::Open); }
                 if screen == Screen::Workspaces { return self.project_discovery.refresh(self.projects.clone(), false).map(Message::ProjectDiscovery); }
                 if screen==Screen::Tools{return capabilities::open(self);}
@@ -2437,14 +2441,13 @@ impl Mercury {
                 return Task::batch([leave, self.update_message(Message::SettingsView(view))]);
             }
             Message::SettingsView(view) => {
-                self.shortcuts.cancel_capture();
-                self.settings_navigation_open = false;
+                self.prepare_navigation();
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
                 if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
                 self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
                 if view==settings::View::Accounts { return accounts::sign_in::refresh(self, None); }
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
-                if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
+                if view == settings::View::Billing { return settings::reopen(self); }
                 if view==settings::View::About{return machine_versions::update(self,machine_versions::Action::Refresh);}
                 if view==settings::View::Memory{return profile_settings::load_memory_providers(self);}
                 if view==settings::View::Teams{return teams::update(self,teams::Action::Refresh);}

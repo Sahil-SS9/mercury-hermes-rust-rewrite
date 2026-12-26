@@ -49,7 +49,10 @@ mod portal {
                 let Some(id) = begin(&mut app.billing, current) else { return Task::none() };
                 Task::perform(fetch(), move |reply| Message::Billing(Action::Loaded(id, reply)))
             }
-            Action::Refresh => Task::none(),
+            Action::Refresh => {
+                app.billing.clear();
+                Task::none()
+            }
             Action::Loaded(id, reply) => {
                 let current = mercury_engine::portal::account_identity();
                 settle(&mut app.billing, id, reply, current.filter(|_| app.portal_connected));

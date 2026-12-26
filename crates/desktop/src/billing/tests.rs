@@ -66,6 +66,20 @@ mod plugin {
 
     fn who(account: &str) -> Option<String> { Some(account.into()) }
 
+    fn session_path() -> std::path::PathBuf {
+        mercury_engine::Session::default_dir().unwrap().join("portal-oauth.json")
+    }
+
+    fn sign_in(token: &str) -> String {
+        use mercury_engine::portal;
+        let session = serde_json::json!({
+            "access_token": token, "inference_base_url": portal::INFERENCE,
+            "expires_at": chrono::Utc::now().timestamp() + 3600, "scope": "inference:invoke"
+        });
+        std::fs::write(session_path(), session.to_string()).unwrap();
+        portal::account_identity().unwrap()
+    }
+
     #[test]
     fn a_reply_shows_only_for_the_account_and_request_it_belongs_to() {
         let mut state = State::default();
@@ -142,7 +156,7 @@ mod plugin {
     fn opening_the_page_drops_the_details_of_an_account_no_longer_signed_in() {
         isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
-            app.portal_connected = true;
+            sign_in("fixture-b");
             app.billing.account = who("a");
             app.billing.overview = Some(Ok(balance("12.50")));
             assert_ne!(mercury_engine::portal::account_identity(), who("a"));
@@ -153,13 +167,70 @@ mod plugin {
     }
 
     #[test]
+    fn reopening_settings_rechecks_the_retained_billing_page() {
+        use crate::Screen;
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let a = sign_in("fixture-a");
+            let _ = app.update(Message::SettingsView(View::Billing));
+            let first = app.billing.request;
+            let _ = app.update(Message::Billing(Action::Loaded(first, Ok((a.clone(), balance("12.50"))))));
+            assert!(element_texts(view(&app)).contains(&"12.50".into()));
+            let _ = app.update(Message::Billing(Action::Refresh));
+            let old = app.billing.request;
+            let _ = app.update(Message::Navigate(Screen::Chat));
+
+            let b = sign_in("fixture-b");
+            let opened = app.update(Message::Navigate(Screen::Provider));
+            let new = app.billing.request;
+            assert!(opened.units() > 0 && app.billing.loading);
+            assert_eq!(app.billing.account.as_ref(), Some(&b));
+            assert_ne!(new, old);
+            assert!(!element_texts(view(&app)).contains(&"12.50".into()));
+            let _ = app.update(Message::Billing(Action::Loaded(old, Ok((a, balance("12.50"))))));
+            assert!(app.billing.loading && app.billing.overview.is_none());
+            let _ = app.update(Message::Billing(Action::Loaded(new, Ok((b, balance("34.00"))))));
+            assert!(element_texts(view(&app)).contains(&"34.00".into()));
+
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            std::fs::remove_file(session_path()).unwrap();
+            let _ = app.update(Message::Navigate(Screen::Provider));
+            assert!(!app.portal_connected && !app.billing.loading);
+            assert!(app.billing.overview.is_none() && app.billing.account.is_none());
+            assert!(element_texts(view(&app)).contains(&"Sign in with Nous Portal".into()));
+        });
+    }
+
+    #[test]
+    fn shortcuts_skip_the_retained_billing_page_and_close_menus() {
+        use crate::{free_tier, tray};
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            sign_in("fixture-a");
+            for (message, target) in [
+                (Message::FreeTier(free_tier::Action::SignIn), View::Accounts),
+                (Message::Tray(tray::Action::Run(tray::Item::AppUpdate)), View::About),
+            ] {
+                app.settings_view = View::Billing;
+                app.attach_menu = true;
+                app.layout_menu = true;
+                let _ = app.update(message);
+                assert_eq!(app.settings_view, target);
+                assert!(!app.attach_menu && !app.layout_menu);
+                assert!(app.portal_connected && !app.billing.loading);
+            }
+        });
+    }
+
+    #[test]
     fn opening_the_page_reads_once_and_other_pages_do_not() {
         isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
-            app.portal_connected = true;
             let _ = app.update(Message::SettingsView(View::About));
-            assert!(!app.billing.loading);
-            let opened = app.update(Message::SettingsView(View::Billing));
+            assert!(!app.billing.loading && !app.portal_connected);
+            sign_in("fixture-a");
+            let opened = slash::run(&mut app, "/usage").unwrap();
+            assert!(app.portal_connected);
             assert!(app.billing.loading && opened.units() > 0);
             assert_eq!(app.update(Message::SettingsView(View::Billing)).units(), 0, "one request at a time");
         });

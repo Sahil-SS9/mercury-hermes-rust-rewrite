@@ -36,6 +36,15 @@ impl View {
     }
 }
 
+/// The settings button restores the selected page without a SettingsView message.
+pub(super) fn reopen(app: &mut Mercury) -> iced::Task<Message> {
+    app.portal_connected = mercury_engine::portal::is_available();
+    if app.settings_view == View::Billing {
+        return super::billing::update(app, super::billing::Action::Refresh);
+    }
+    iced::Task::none()
+}
+
 pub(super) fn provider(app: &Mercury) -> Element<'_, Message> {
     responsive(move |size| shell(app, size.width, false)).into()
 }
